@@ -124,8 +124,7 @@ function eventCoversDate_(e, iso) {
 function createEventText_(e, iso) {
   const block = document.createElement('div');
   block.className = `eventText ${typeClass_(e.type)}`;
-  // 種別の色はマスタ（masters.types）から引く。マスタに無いコードは既定の色
-  block.style.setProperty('--typeColor', typeColor(e.type), 'important');
+  // 上の色の線は GAS 版と同じく CSS の種別クラスの固定色（ディレクター判断 2026-12-03）
   // 複数日の予定の 2 日目以降
   const isContinuation = !!iso && iso > e.date;
 
