@@ -1,0 +1,174 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>社長スケジュール</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <!-- ヘッダー -->
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">
+        <span class="lineworks-logo">LINE WORKS</span>
+        <span class="brand-title">社長スケジュール</span>
+        <span class="subtle" id="userBadge">読み込み中…</span>
+      </div>
+      <div class="topbar__right">
+        <div class="infobar">
+          <div class="infoItem">
+            <span class="k">基準月</span><span class="v" id="baseMonth">—</span>
+          </div>
+          <div class="sep"></div>
+          <div class="infoItem">
+            <span class="k">編集</span><span class="v" id="editableRange">—</span>
+          </div>
+          <div class="sep"></div>
+          <div class="infoItem">
+            <span class="k">権限</span><span class="v" id="role">—</span>
+          </div>
+        </div>
+        <span class="sync-status" id="syncStatus_info"></span>
+        <button class="btn" id="reloadBtn" type="button">再読込</button>
+        <button class="btn btn--sync" id="syncBtn" type="button">GCal同期</button>
+        <button class="btn btn--ghost" id="archiveBtn" type="button">過去一覧</button>
+        <a href="https://script.google.com/a/macros/lineworks-local.info/s/AKfycbx2eyJMOYP9o--GPBuhY-pj071IIR6Kqb_0xALwwNzdLQZux0dIAlL3P9EoCucnzXA/exec" id="portalLink" class="portal-link">社内ポータルへ移動</a>
+      </div>
+    </div>
+  </header>
+
+  <!-- メインコンテンツ -->
+  <main class="container">
+    <!-- ホワイトボード -->
+    <section class="board board--full">
+      <div class="monthGrid monthGrid--big" id="grid1"></div>
+      <div class="monthGrid monthGrid--big monthGrid--spaced" id="grid2"></div>
+    </section>
+  </main>
+
+  <!-- 予定追加・編集モーダル -->
+  <div class="modal" id="modal" aria-hidden="true">
+    <div class="modal__backdrop" id="modalBackdrop"></div>
+    <div class="modal__panel">
+      <div class="modal__header">
+        <div class="modal__title" id="modalTitle">予定</div>
+        <button class="iconBtn" id="modalClose" type="button" aria-label="閉じる">×</button>
+      </div>
+
+      <div class="modal__body">
+        <!-- GCal元情報表示 -->
+        <div class="gcal-source-info" id="gcalSourceInfo" style="display:none;"></div>
+        <div class="formRow">
+          <label for="f_date">日付 <span class="required">*</span></label>
+          <input id="f_date" type="date" required />
+        </div>
+
+        <div class="formRow two">
+          <div>
+            <label>開始時刻</label>
+            <input id="f_start" type="hidden" />
+            <div class="clock-input" id="f_start_display" tabindex="0">--:--</div>
+          </div>
+          <div>
+            <label>終了時刻</label>
+            <input id="f_end" type="hidden" />
+            <div class="clock-input" id="f_end_display" tabindex="0">--:--</div>
+          </div>
+        </div>
+        <div class="dateLockNote" id="dateLockNote">日時の変更は Google カレンダーで行ってください。</div>
+        <div class="formRow">
+          <label for="f_type">予定種別 <span class="required">*</span></label>
+          <select id="f_type" required></select>
+        </div>
+        <div class="formRow">
+          <label for="f_title">件名 <span class="required">*</span></label>
+          <input id="f_title" type="text" maxlength="100" required />
+        </div>
+        <div class="formRow">
+          <label for="f_location">場所</label>
+          <input id="f_location" type="text" maxlength="100" />
+        </div>
+        <div class="formRow">
+          <label for="f_memo">メモ</label>
+          <textarea id="f_memo" rows="3" maxlength="500"></textarea>
+        </div>
+        <div class="formRow two">
+          <div>
+            <label for="f_order">表示順（任意）</label>
+            <input id="f_order" type="number" min="0" step="1" />
+          </div>
+        </div>
+        <div class="editHint" id="editHint"></div>
+
+        <!-- 日付設定ボタン（出勤日/休日）- 下部に配置 -->
+        <div class="daySettingButtons" id="daySettingButtons">
+          <button type="button" class="daySettingBtn daySettingBtn--workday" id="btnWorkday">
+            <span class="daySettingBtn__icon">🏭</span>
+            <span>出勤日に設定</span>
+          </button>
+          <button type="button" class="daySettingBtn daySettingBtn--holiday" id="btnHoliday">
+            <span class="daySettingBtn__icon">🎌</span>
+            <span>休日に設定</span>
+          </button>
+        </div>
+      </div>
+
+      <div class="modal__footer">
+        <button class="btn btn--danger" id="deleteBtn" type="button" title="予定の削除はGoogleカレンダーから行ってください">削除</button>
+        <div class="spacer"></div>
+        <div class="save-status" id="saveStatus">
+          <span class="status-icon"></span>
+          <span class="status-text"></span>
+        </div>
+        <button class="btn btn--ghost" id="cancelBtn" type="button">キャンセル</button>
+        <button class="btn btn--primary" id="saveBtn" type="button">保存</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 過去一覧ドロワー（閲覧のみ） -->
+  <div class="drawer" id="drawer" aria-hidden="true">
+    <div class="drawer__backdrop" id="drawerBackdrop"></div>
+    <div class="drawer__panel">
+      <div class="drawer__header">
+        <div class="drawer__title">過去一覧（閲覧のみ）</div>
+        <button class="iconBtn" id="drawerClose" type="button" aria-label="閉じる">×</button>
+      </div>
+      <div class="drawer__body">
+        <div class="formRow archive-controls">
+          <label for="archiveMonth">月を選択</label>
+          <input id="archiveMonth" type="month" />
+          <button class="btn" id="archiveLoad" type="button">読み込み</button>
+        </div>
+        <div class="tableWrap">
+          <table class="tbl" id="archiveTable">
+            <thead>
+              <tr>
+                <th>日付</th>
+                <th>時刻</th>
+                <th>種別</th>
+                <th>件名</th>
+                <th>場所</th>
+                <th>状態</th>
+              </tr>
+            </thead>
+            <tbody></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ローディングオーバーレイ -->
+  <div class="loading" id="loading" aria-hidden="true">
+    <div class="loading__spinner"></div>
+    <div class="loading__text">読み込み中...</div>
+  </div>
+
+  <!-- トースト通知 -->
+  <div class="toast-container" id="toastContainer"></div>
+
+  <script src="app.js"></script>
+</body>
+</html>
