@@ -289,7 +289,7 @@ def test_bootstrap_event_fields(client, db, login_as, setup):
         "start_time": "", "end_time": "", "is_all_day": True, "title": "上書き", "location": "大阪",
         "memo": "メモ\n――――\n説明", "gcal_title": "元", "gcal_location": "大阪", "gcal_description": "説明",
         "board_title": "上書き", "board_location": "", "board_memo": "メモ", "type": "TRAVEL",
-        "display_order": 0, "pin": False, "gcal_status": "confirmed", "_row": 20}
+        "display_order": 0, "pin": False, "gcal_status": "confirmed", "_row": 20, "board_updated_at": ""}
     assert events["f"]["title"] == "件名" and events["f"]["memo"] == "" and events["f"]["end_date"] == "2026-12-15"
     assert events["f"]["_row"] is None
 
@@ -297,7 +297,8 @@ def test_bootstrap_event_fields(client, db, login_as, setup):
 def test_bootstrap_shape_with_sync_status(client, db, login_as, setup):
     login_as(VIEWER)
     body = rpc_call(client, "getBootstrap").json()
-    assert set(body) == {"ok", "user", "settings", "masters", "range", "events", "notes", "daySettings", "syncStatus"}
+    assert set(body) == {"ok", "user", "settings", "masters", "range", "events", "notes", "daySettings", "syncStatus",
+                         "notesUpdatedAt", "daySettingsUpdatedAt"}
     assert body["settings"] == {"tz": "Asia/Tokyo", "baseMonth": "2026-12", "editableMonths": 2}
     assert body["syncStatus"] == {"enabled": True, "lastSyncAt": None, "calendarId": CAL}
 

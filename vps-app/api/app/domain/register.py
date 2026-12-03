@@ -10,6 +10,13 @@ GAS と変えたところ（仕様書・01-decisions.md の決定による）:
 - resetAndResync は events を消さず、カレンダーの値（gcal_ 列）だけを取り直す（board_ 列の書き足しを残す）。
 - 日付として読めない日付（setDaySetting の dateISO・日付の無い予定）は OUT_OF_EDITABLE_RANGE で止める
   （GAS は Invalid Date の比べ方で通してしまい、壊れた行を足していた）。
+- saveBoardOverride: board_title・board_location がカレンダーの値（gcal_title・gcal_location）と同じなら空で保存する
+  （空＝カレンダーの値を使う。癖 12）。pin は送られたときだけ変える（画面は送らない）。
+- getBootstrap に、ログインし直した後の送り直しの確かめ用の更新日時を足す（events の board_updated_at、
+  notesUpdatedAt・daySettingsUpdatedAt）。
+- upsertNote・setDaySetting は、同じ月・日を 2 人が同時に保存しても主キーが重ならない（INSERT … ON CONFLICT DO NOTHING
+  の後に行ロックで読み直す）。
+- manualSyncNow: 移行の前は {ok:false, error:'NOT_MIGRATED'}。失敗の詳細は editor 未満には SYNC_FAILED だけを返す。
 """
 from __future__ import annotations
 
@@ -21,7 +28,7 @@ from typing import Any
 from sqlalchemy import and_, func, or_, select
 
 from app import masters, sheet_queue, timeutil
-from app.constants import KEY_GCAL_CALENDAR_ID, KEY_GCAL_LAST_SYNC_AT, KEY_GCAL_SYNC_ENABLED
+from app.constants import ERR_NOT_MIGRATED, KEY_GCAL_CALENDAR_ID, KEY_GCAL_LAST_SYNC_AT, KEY_GCAL_SYNC_ENABLED
 from app.models import DaySetting, Event, Note, SheetSetting
 from app.rpc import RpcContext, RpcError
 from app.services import calendar_sync, write_gate
@@ -29,6 +36,9 @@ from app.services import calendar_sync, write_gate
 ERR_FORBIDDEN = "FORBIDDEN"
 ERR_OUT_OF_RANGE = "OUT_OF_EDITABLE_RANGE: 当月＋翌月のみ編集可能です"
 ERR_INVALID_MONTH = "INVALID_MONTH"
+ERR_SYNC_FAILED = "SYNC_FAILED"
+# manualSyncNow で editor 未満にもそのまま返す誤り（ほかの誤りの詳細は SYNC_FAILED にまとめる）
+PUBLIC_SYNC_ERRORS = frozenset({"SYNC_DISABLED", "CALENDAR_ID_NOT_SET", "LOCK_TIMEOUT", ERR_NOT_MIGRATED})
 _MONTH_RE = re.compile(r"\d{4}-\d{2}")
 
 
@@ -71,6 +81,32 @@ def _is_true(value: Any) -> bool:
 def _require_editor(ctx: RpcContext) -> None:
     if not ctx.can_edit:
         raise RpcError(ERR_FORBIDDEN)
+
+
+def _iso(value) -> str:
+    return timeutil.iso_utc_z(value) if value is not None else ""
+
+
+def _insert_ignore(db, model, values: dict, key_column: str) -> None:
+    """INSERT … ON CONFLICT DO NOTHING（同じ主キーを同時に入れても 500 にしない）。"""
+    if db.get_bind().dialect.name == "postgresql":
+        from sqlalchemy.dialects.postgresql import insert
+    else:
+        from sqlalchemy.dialects.sqlite import insert
+    db.execute(insert(model).values(**values).on_conflict_do_nothing(index_elements=[key_column]))
+
+
+def _locked_row(db, model, key_attr: str, key):
+    """行ロックを取って DB の今の値で読み直す（無ければ None）。"""
+    return db.execute(select(model).where(getattr(model, key_attr) == key).with_for_update()
+                      .execution_options(populate_existing=True)).scalar_one_or_none()
+
+
+def _upsert_locked(db, model, key_attr: str, key, defaults: dict):
+    """無ければ足し（重なれば何もしない）、行ロックを取って読み直した行を返す。"""
+    db.flush()
+    _insert_ignore(db, model, {key_attr: key, **defaults}, key_attr)
+    return _locked_row(db, model, key_attr, key)
 
 
 # ===== 設定・範囲 =====
@@ -145,6 +181,8 @@ def _event_view(row: Event) -> dict:
         "pin": bool(row.pin),
         "gcal_status": (row.gcal_status or "").strip(),
         "_row": row.sheet_row,
+        # ログインし直した後の送り直しの確かめ用（VPS で足した。空は ''）
+        "board_updated_at": _iso(row.board_updated_at),
     }
 
 
@@ -182,23 +220,26 @@ def list_board_events(db, from_iso: str, to_iso: str) -> list[dict]:
 # ===== getBootstrap =====
 
 
-def _notes_map(db, from_month: str, to_month: str) -> dict:
-    out = {}
+def _notes_rows(db, from_month: str, to_month: str) -> list[Note]:
+    out = []
     for row in db.scalars(select(Note).order_by(Note.sheet_row.is_(None), Note.sheet_row, Note.month_key)):
         key = (row.month_key or "").strip()
         if key and from_month <= key <= to_month:
-            out[key] = row.note or ""
+            out.append(row)
     return out
+
+
+def _notes_map(db, from_month: str, to_month: str) -> dict:
+    return {row.month_key.strip(): row.note or "" for row in _notes_rows(db, from_month, to_month)}
+
+
+def _day_settings_rows(db) -> list[DaySetting]:
+    """GAS の getDaySettingsMap_（範囲で絞らず、種別が空でない行をすべて）。"""
+    return [row for row in db.scalars(select(DaySetting).order_by(DaySetting.date)) if (row.type or "").strip()]
 
 
 def _day_settings_map(db) -> dict:
-    """GAS の getDaySettingsMap_（範囲で絞らず、種別が空でない行をすべて）。"""
-    out = {}
-    for row in db.scalars(select(DaySetting).order_by(DaySetting.date)):
-        kind = (row.type or "").strip()
-        if kind:
-            out[row.date.isoformat()] = kind
-    return out
+    return {row.date.isoformat(): row.type.strip() for row in _day_settings_rows(db)}
 
 
 def getBootstrap(ctx: RpcContext):
@@ -215,6 +256,10 @@ def getBootstrap(ctx: RpcContext):
         "notes": _notes_map(ctx.db, base, timeutil.add_months(base, 1)),
         "daySettings": _day_settings_map(ctx.db),
         "syncStatus": masters.sync_status(ctx.db),
+        # ログインし直した後の送り直しの確かめ用（VPS で足した）
+        "notesUpdatedAt": {row.month_key.strip(): _iso(row.updated_at)
+                           for row in _notes_rows(ctx.db, base, timeutil.add_months(base, 1))},
+        "daySettingsUpdatedAt": {row.date.isoformat(): _iso(row.updated_at) for row in _day_settings_rows(ctx.db)},
     }
 
 
@@ -247,10 +292,13 @@ def saveBoardOverride(ctx: RpcContext, payload=None):
     assert_can_edit_date(settings_for(ctx), row.date)
 
     # board_ 列だけ（L〜Q と S・T）。送られた項目だけを書く（GAS の !== undefined）。hidden は使わない（GAS と同じ）
+    # 件名・場所がカレンダーの値と同じなら空で保存する（空＝カレンダーの値を使う。後でカレンダーを直したら追う。癖 12）
     if "board_title" in payload:
-        row.board_title = _js_string(payload["board_title"])
+        title = _js_string(payload["board_title"])
+        row.board_title = "" if title.strip() == (row.gcal_title or "").strip() else title
     if "board_location" in payload:
-        row.board_location = _js_string(payload["board_location"])
+        location = _js_string(payload["board_location"])
+        row.board_location = "" if location.strip() == (row.gcal_location or "").strip() else location
     if "board_memo" in payload:
         row.board_memo = _js_string(payload["board_memo"])
     if "type" in payload:
@@ -278,10 +326,7 @@ def upsertNote(ctx: RpcContext, monthKey=None, text=None):
     base = timeutil.base_month(ctx.now)
     if monthKey not in (base, timeutil.add_months(base, 1)):
         raise RpcError("OUT_OF_EDITABLE_RANGE")
-    row = ctx.db.get(Note, monthKey)
-    if row is None:
-        row = Note(month_key=monthKey, cell_kinds={})
-        ctx.db.add(row)
+    row = _upsert_locked(ctx.db, Note, "month_key", monthKey, {"cell_kinds": {}})
     row.note = _or_empty(text)
     row.updated_at = ctx.now
     row.updated_at_text = ""
@@ -298,10 +343,14 @@ def setDaySetting(ctx: RpcContext, dateISO=None, type=None, memo=None):  # noqa:
     _require_editor(ctx)
     day = _parse_iso_date(dateISO)
     assert_can_edit_date(settings_for(ctx), day)
-    row = ctx.db.get(DaySetting, day)
+    removing = type is None or type == ""
+    if removing:
+        row = _locked_row(ctx.db, DaySetting, "date", day)
+    else:
+        row = _upsert_locked(ctx.db, DaySetting, "date", day, {"cell_kinds": {}})
     exists = row is not None and bool((row.type or "").strip())
 
-    if type is None or type == "":
+    if removing:
         # 解除: GAS は行を消す。VPS は行を残して B〜E を空にする（仕様書 7-2）
         if exists:
             row.type = ""
@@ -313,9 +362,6 @@ def setDaySetting(ctx: RpcContext, dateISO=None, type=None, memo=None):  # noqa:
             sheet_queue.enqueue_day_setting_row(ctx.db, day)
         return {"ok": True, "action": "removed"}
 
-    if row is None:
-        row = DaySetting(date=day, cell_kinds={})
-        ctx.db.add(row)
     row.type = _js_string(type)
     row.memo = _or_empty(memo)
     row.updated_at = ctx.now
@@ -331,7 +377,17 @@ def setDaySetting(ctx: RpcContext, dateISO=None, type=None, memo=None):  # noqa:
 
 
 def manualSyncNow(ctx: RpcContext):
-    return calendar_sync.sync_once(ctx.db, reason="manual")
+    """誰でも押せる（読むだけ）。鍵を待たない・読み直しは少なめ（calendar_sync の manual）。
+
+    失敗の詳細（Calendar API の文など）は editor・admin にだけ返し、ほかの人には SYNC_FAILED だけを返す。
+    """
+    result = dict(calendar_sync.sync_once(ctx.db, reason="manual"))
+    if ctx.can_edit:
+        return result
+    result.pop("refetchError", None)
+    if result.get("ok") is False and result.get("error") not in PUBLIC_SYNC_ERRORS:
+        return {"ok": False, "error": ERR_SYNC_FAILED}
+    return result
 
 
 def resetAndResync(ctx: RpcContext):

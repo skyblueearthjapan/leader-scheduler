@@ -91,7 +91,8 @@ function classifyEventType_(title, description) {
 // Webアプリ エントリーポイント
 // =============================================================================
 
-function doGet() {
+function doGet(e) {
+  const moved_ = migrationNoticePage_(e); if (moved_) return moved_;  // 移転モード（Cutover.gs）
   const t = HtmlService.createTemplateFromFile('index');
   t.PORTAL_URL = 'https://script.google.com/a/macros/lineworks-local.info/s/AKfycbx2eyJMOYP9o--GPBuhY-pj071IIR6Kqb_0xALwwNzdLQZux0dIAlL3P9EoCucnzXA/exec';
   return t.evaluate()
@@ -472,6 +473,7 @@ function listBoardEvents_(fromISO, toISO) {
  * - board_列は絶対に上書きしない
  */
 function syncFromGcalToSheet() {
+  const migrated_ = migratedGuard_(); if (migrated_) return migrated_;  // 移転モード（Cutover.gs）
   const lock = LockService.getDocumentLock();
   try {
     lock.waitLock(30000);
@@ -721,6 +723,7 @@ function writeGcalColumnsOnly_(sh, rowNum, patch) {
  * ※ hidden は無効（全件表示のため）
  */
 function saveBoardOverride(payload) {
+  const migrated_ = migratedGuard_(); if (migrated_) return migrated_;  // 移転モード（Cutover.gs）
   const lock = LockService.getDocumentLock();
   try {
     lock.waitLock(10000);
@@ -958,6 +961,7 @@ function getNotesMap_(fromMonthYYYYMM, toMonthYYYYMM) {
 }
 
 function upsertNote(monthKey, text) {
+  const migrated_ = migratedGuard_(); if (migrated_) return migrated_;  // 移転モード（Cutover.gs）
   const lock = LockService.getDocumentLock();
   try {
     lock.waitLock(10000);
@@ -1062,6 +1066,7 @@ function getDaySettingsMap_(fromISO, toISO) {
 }
 
 function setDaySetting(dateISO, type, memo) {
+  const migrated_ = migratedGuard_(); if (migrated_) return migrated_;  // 移転モード（Cutover.gs）
   const lock = LockService.getDocumentLock();
   try {
     lock.waitLock(10000);
@@ -1141,6 +1146,7 @@ function setDaySetting(dateISO, type, memo) {
  * 03_Eventsシートのデータをすべてクリア（ヘッダー行は残す）
  */
 function clearAllEvents() {
+  const migrated_ = migratedGuard_(); if (migrated_) return migrated_;  // 移転モード（Cutover.gs）
   const ss = SpreadsheetApp.getActive();
   const sh = ss.getSheetByName(SHEET_EVENTS);
 
@@ -1167,6 +1173,7 @@ function clearAllEvents() {
  * BOARDリセット＆再同期（クリア→同期を一括実行）
  */
 function resetAndResync() {
+  const migrated_ = migratedGuard_(); if (migrated_) return migrated_;  // 移転モード（Cutover.gs）
   console.log('=== Starting reset and resync ===');
 
   // Step 1: クリア

@@ -90,11 +90,90 @@ def test_write_requests_allowlist():
 
 
 def test_settings_tab_only_one_value_cell():
-    safety.assert_write_requests([_update(3, 30, 1)], "01_Settings", 3)  # B31
+    safety.assert_write_requests([_update(3, 30, 1)], "01_Settings", 3, settings_row=31)  # B31
     for req in (_update(3, 30, 0), _update(3, 30, 1, 1, 2), _update(3, 5, 1), _update(3, 6, 1), _update(3, 4, 1),
                 _update(3, 0, 1), {"appendDimension": {"sheetId": 3, "dimension": "ROWS", "length": 1}}):
         with pytest.raises(UnsafeWriteError):
-            safety.assert_write_requests([req], "01_Settings", 3)
+            safety.assert_write_requests([req], "01_Settings", 3, settings_row=31)
+
+
+def test_settings_tab_only_the_last_sync_row():
+    """01_Settings に書けるのは、DB に写したシートで gcal_last_sync_at がある行の B 列だけ（ほかの行の B 列は止める）。"""
+    with pytest.raises(UnsafeWriteError):
+        safety.assert_write_requests([_update(3, 30, 1)], "01_Settings", 3)  # 行が決まっていない
+    with pytest.raises(UnsafeWriteError):
+        safety.assert_write_requests([_update(3, 8, 1)], "01_Settings", 3, settings_row=31)  # B9（ほかのキー）
+    with pytest.raises(UnsafeWriteError):
+        safety.assert_write_requests([_update(3, 12, 1)], "01_Settings", 3, settings_row=31)  # B13（種別マスタ）
+
+
+def test_settings_row_for_comes_from_db_copy(db):
+    from app.models import SheetSetting
+
+    db.add_all([SheetSetting(sheet_row=9, key="gcal_last_sync_at", value="x", value_kind="string"),
+                SheetSetting(sheet_row=20, key="gcal_last_sync_at", value="y", value_kind="string"),
+                SheetSetting(sheet_row=3, key="gcal_sync_enabled", value="TRUE", value_kind="bool")])
+    db.commit()
+    assert safety.settings_row_for(db) == 9
+    with pytest.raises(UnsafeWriteError):
+        safety.settings_row_for(db, "gcal_sync_enabled")
+
+
+@pytest.mark.parametrize("tab,row_index", [
+    ("03_Events", 0), ("03_Events", 4), ("04_DaySettings", 0), ("05_Notes", 0),
+])
+def test_header_rows_of_row_tabs_are_not_writable(tab, row_index):
+    """03 の 1〜5 行目、04・05 の 1 行目（見出し）への行単位の書き込みは止める。"""
+    with pytest.raises(UnsafeWriteError):
+        safety.assert_write_requests([_update(7, row_index, 0, 1, 3)], tab, 7)
+    # 2 行以上にまたがって見出しに入る書き込みも止める
+    with pytest.raises(UnsafeWriteError):
+        safety.assert_write_requests([_update(7, max(row_index - 1, 0), 0, 3, 3)], tab, 7)
+
+
+def test_header_rewrite_only_with_explicit_flag():
+    """癖 9 の見出しの書き直し（03 の 5 行目）だけは allow_header_rewrite=True で通る。ほかの見出しの行は通らない。"""
+    safety.assert_write_requests([_update(7, 4, 0, 1, 21)], "03_Events", 7, allow_header_rewrite=True)
+    for tab, row_index in (("03_Events", 0), ("03_Events", 3), ("05_Notes", 0)):
+        with pytest.raises(UnsafeWriteError):
+            safety.assert_write_requests([_update(7, row_index, 0)], tab, 7, allow_header_rewrite=True)
+    with pytest.raises(UnsafeWriteError):
+        safety.assert_write_requests([_update(7, 4, 0, 2, 21)], "03_Events", 7, allow_header_rewrite=True)
+
+
+def test_sheets_api_private_call_is_not_used_outside():
+    """SheetsApi._call は sheets_api.py の外から使わない（新しいシートを作るのは create_spreadsheet だけ）。"""
+    root = APP_DIR.parent
+    pattern = re.compile(r"\._call\(")
+    for folder in (root / "app", root / "tools"):
+        for path in folder.rglob("*.py"):
+            if path.name == "sheets_api.py":
+                continue
+            assert not pattern.search(path.read_text(encoding="utf-8")), f"{path} が _call を使っています"
+
+
+def test_session_defaults_are_short():
+    """ログインの持ち時間の既定は 14 日・無操作 168 時間（ディレクター判断）。"""
+    from app.config import Settings
+
+    assert Settings.model_fields["session_max_age_days"].default == 14
+    assert Settings.model_fields["session_idle_hours"].default == 168
+    example = (APP_DIR.parent.parent / ".env.example").read_text(encoding="utf-8")
+    assert "SESSION_MAX_AGE_DAYS=14" in example and "SESSION_IDLE_HOURS=168" in example
+    compose = (APP_DIR.parent.parent / "docker-compose.yml").read_text(encoding="utf-8")
+    assert "${SESSION_MAX_AGE_DAYS:-14}" in compose and "${SESSION_IDLE_HOURS:-168}" in compose
+
+
+def test_staging_placeholder_starts_without_sheets():
+    """STAGING_SPREADSHEET_ID が仮の値でも staging は起動でき、シートへは書かない。"""
+    s = make_settings(staging_spreadsheet_id=config.STAGING_SPREADSHEET_ID_PLACEHOLDER)
+    assert s.sheets_enabled is False
+    safety.verify_startup(s)
+    with pytest.raises(UnsafeWriteError):
+        safety.assert_writable(config.STAGING_SPREADSHEET_ID_PLACEHOLDER, "03_Events", "row_sync", s)
+    assert make_settings().sheets_enabled is True
+    # production では仮の値の扱いは無い（本番のシートを使う）
+    assert make_settings(app_env="production", staging_spreadsheet_id="").sheets_enabled is True
 
 
 def test_only_last_sync_key_is_writable():

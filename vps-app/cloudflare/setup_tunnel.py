@@ -13,6 +13,7 @@ TUNNEL_TOKEN は画面に出さず、--out のファイルにだけ書く。
   python setup_tunnel.py --out <file>       # 作成（Tunnel・ingress・CNAME）
 """
 import json
+import os
 import sys
 import urllib.error
 import urllib.parse
@@ -95,9 +96,19 @@ def main(argv):
     print("dns: OK")
     tunnel_token = api("GET", f"/accounts/{account_id}/cfd_tunnel/{tunnel_id}/token")
     out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(f"TUNNEL_TOKEN={tunnel_token}\n", encoding="utf-8")
+    write_secret(out, f"TUNNEL_TOKEN={tunnel_token}\n")
     print(f"TUNNEL_TOKEN を書いた: {out}")
     return 0
+
+
+def write_secret(path: Path, text: str) -> None:
+    """秘密のファイルを本人だけが読める権限（600）で書く（作る瞬間からほかの人に読ませない）。"""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.write(fd, text.encode("utf-8"))
+    finally:
+        os.close(fd)
+    os.chmod(path, 0o600)
 
 
 if __name__ == "__main__":

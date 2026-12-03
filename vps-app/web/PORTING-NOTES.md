@@ -17,7 +17,7 @@ GAS の `gas/index.html`・`gas/styles.html`・`gas/app.html` を、静的ファ
 | 何を | どう変えたか | 理由 |
 |---|---|---|
 | サーバー呼び出し `gas(method, ...args)` | 中身だけを `fetch('/api/rpc/' + method, {method:'POST', body: JSON.stringify({args})})` に置き換えた。戻り値の JSON（`{ok:true,...}` など）はそのまま返す | `google.script.run` が無い。呼ぶ側のコードは変えずに済む |
-| HTTP 401 | 書き込み（`saveBoardOverride`・`upsertNote`・`setDaySetting`）なら呼び出しを `sessionStorage`（キー `leader.pendingWrites`）に退避し、`/auth/login?next=<今の URL>` へ移る。ログインし直して画面を開くと、24 時間以内・同じメールの退避分を送り直してから読み直す | ログイン切れで書いた内容を失わないため（スキル `07-pitfalls.md` 罠 20）。楽観的更新で閉じたモーダルや、備考の自動保存の分が対象 |
+| HTTP 401 | 書き込み（`saveBoardOverride`・`upsertNote`・`setDaySetting`）なら呼び出しを `sessionStorage`（キー `leader.pendingWrites`）に退避し、`/auth/login?next=<今の URL>` へ移る。ログインし直して画面を開くと、24 時間以内・同じメールの退避分を送り直してから読み直す。送る前に、サーバーの更新日時（getBootstrap の `board_updated_at`・`notesUpdatedAt`・`daySettingsUpdatedAt`）が退避した時刻より新しければ送らない（後の保存を古い値で上書きしない。件数をトーストで出す）。備考の自動保存の失敗もトーストで出す | ログイン切れで書いた内容を失わないため（スキル `07-pitfalls.md` 罠 20）。楽観的更新で閉じたモーダルや、備考の自動保存の分が対象 |
 | 401 以外の HTTP エラー・通信エラー | エラーの文を持つ `Error` で reject（GAS の withFailureHandler と同じ）。呼ぶ側のトースト・alert・元に戻す処理はそのまま | 今の扱いと同じにするため |
 | ログイン画面へ移る途中 | トーストと「読み込みエラー」の alert を出さず、読み込み中の表示を残す | 一瞬エラーが見えて移るのを避ける |
 | `<?!= include_('styles') ?>` | `<link rel="stylesheet" href="styles.css">` | テンプレートが無い |
@@ -29,9 +29,10 @@ GAS の `gas/index.html`・`gas/styles.html`・`gas/app.html` を、静的ファ
 
 | 癖 | 画面の変更 |
 |---|---|
-| 1 日時・状態を変えても保存されない | 編集モーダルの日付・開始・終了時刻は常に表示だけ（日付欄は disabled、時刻欄は `disabled` クラス）。下に小さく「日時の変更は Google カレンダーで行ってください。」を出す（複数日の予定は「期間: 開始日 〜 最終日。」を前に付ける）。状態（`f_status`）の欄を消した（表示順の欄は 2 列の左半分のまま）。保存で送るのは今と同じ board_ の項目（`gcal_event_id, board_title, board_location, board_memo, type, display_order, pin`）。楽観的更新でも日付・時刻は触らない。日付欄の change の受け口は要らなくなったので外した |
+| 1 日時・状態を変えても保存されない | 編集モーダルの日付・開始・終了時刻は常に表示だけ（日付欄は disabled、時刻欄は `disabled` クラス）。下に小さく「日時の変更は Google カレンダーで行ってください。」を出す（複数日の予定は「期間: 開始日 〜 最終日。」を前に付ける）。状態（`f_status`）の欄を消した（表示順の欄は 2 列の左半分のまま）。保存で送るのは board_ の項目（`gcal_event_id, board_title, board_location, board_memo, type, display_order`。pin は癖 12 で送らない）。楽観的更新でも日付・時刻は触らない。日付欄の change の受け口は要らなくなったので外した |
 | 4 複数日の予定が開始日にしか出ない | 予定の `end_date`（無い・`date` 以前なら単日）を見て、開始日〜最終日のボード内のすべての日に出す。2 日目以降は件名の前に「（続き）」。並びはサーバーの順（開始日順）のまま |
 | 5 過去一覧が使えない | 「読み込み」で `listArchive(月キー)` を呼び、表（日付・時刻・種別・件名・場所・状態）に出す。時刻は終日なら「終日」、それ以外は「開始–終了」。種別はマスタの名前（無ければコード）。状態は `is_deleted` が真なら「削除」、ほかは空。`end_date` があれば日付欄を「開始 〜 最終」にする。0 件なら「この月の予定はありません」。失敗はトースト |
+| 12 保存でカレンダーの値が書き足しに写る（レビューで追加） | 件名・場所がカレンダーの値（`gcal_title`・`gcal_location`）と同じなら空で送る（空＝カレンダーの値を使う）。メモの欄（`f_memo`）は `board_memo` だけを出して編集し、カレンダーの説明（`gcal_description`）はモーダル上部の `gcalSourceInfo`（「Googleカレンダーの元情報」）に読むだけで出す（GAS 版は `memo`＝書き足しと説明をつないだ文を欄に入れていたため、保存のたびに説明が書き足しへ写っていた）。`pin` は送らない（ピンの欄が無いのに `pin:false` を送り、ほかの人が付けたピンを外していた） |
 | 6 autosave | 移さない（`styles.css` の `.save-status` と、モーダルの空の `#saveStatus` は見た目を変えないため残した） |
 
 ### 判断して決めたこと（ディレクターの確認がほしい）

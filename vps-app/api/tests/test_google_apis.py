@@ -75,7 +75,7 @@ def _sheets(responses, settings):
 def test_write_setting_value_checks_key_first(settings):
     api, sess = _sheets([FakeResp(200, {"valueRanges": [{"values": [["gcal_last_sync_at"]]}]}), FakeResp(200, META),
                          FakeResp(200, {})], settings)
-    api.write_setting_value("staging-sheet-id", "gcal_last_sync_at", 31, "2026-12-03T11:15:44.000Z")
+    api.write_setting_value("staging-sheet-id", "gcal_last_sync_at", 31, "2026-12-03T11:15:44.000Z", allowed_row=31)
     method, url, _, body = sess.calls[-1]
     assert method == "POST" and url.endswith(":batchUpdate")
     start = body["requests"][0]["updateCells"]["start"]
@@ -85,15 +85,52 @@ def test_write_setting_value_checks_key_first(settings):
 def test_write_setting_value_refuses_wrong_key_or_production(settings):
     api, sess = _sheets([FakeResp(200, {"valueRanges": [{"values": [["gcal_sync_token"]]}]})], settings)
     with pytest.raises(SheetsError):
-        api.write_setting_value("staging-sheet-id", "gcal_last_sync_at", 31, "x")
+        api.write_setting_value("staging-sheet-id", "gcal_last_sync_at", 31, "x", allowed_row=31)
     assert all(c[0] == "GET" for c in sess.calls)
     api, _ = _sheets([], settings)
     from app import config
 
     with pytest.raises(UnsafeWriteError):
-        api.write_setting_value(config.PROD_SPREADSHEET_ID_FIXED, "gcal_last_sync_at", 31, "x")
+        api.write_setting_value(config.PROD_SPREADSHEET_ID_FIXED, "gcal_last_sync_at", 31, "x", allowed_row=31)
     with pytest.raises(UnsafeWriteError):
-        api.write_setting_value("staging-sheet-id", "gcal_sync_token", 31, "x")
+        api.write_setting_value("staging-sheet-id", "gcal_sync_token", 31, "x", allowed_row=31)
+
+
+def test_write_setting_value_refuses_row_other_than_db_copy(settings):
+    """書く行が、DB に写したシートで決めた gcal_last_sync_at の行と違えば、何も読まず・書かずに止める。"""
+    api, sess = _sheets([], settings)
+    with pytest.raises(UnsafeWriteError):
+        api.write_setting_value("staging-sheet-id", "gcal_last_sync_at", 12, "x", allowed_row=31)
+    with pytest.raises(UnsafeWriteError):
+        api.write_setting_value("staging-sheet-id", "gcal_last_sync_at", 31, "x", allowed_row=None)
+    assert sess.calls == []
+
+
+def test_create_spreadsheet_is_public_and_refuses_production_id(settings):
+    api, sess = _sheets([FakeResp(200, {"spreadsheetId": "new-staging"})], settings)
+    assert api.create_spreadsheet({"properties": {"title": "x"}, "sheets": []}) == "new-staging"
+    assert sess.calls[-1][0] == "POST"
+    from app import config
+
+    api, _ = _sheets([FakeResp(200, {"spreadsheetId": config.PROD_SPREADSHEET_ID_FIXED})], settings)
+    with pytest.raises(SheetsError):
+        api.create_spreadsheet({"properties": {"title": "x"}, "sheets": []})
+
+
+def test_header_rewrite_needs_hand_typed_id(settings):
+    """癖 9 の見出しの書き直しは、手で入れた ID がこのシートと同じときだけ。"""
+    from tools import cutover_sheet_fixes as cut
+
+    api, sess = _sheets([FakeResp(200, META), FakeResp(200, {})], settings)
+    with pytest.raises(UnsafeWriteError):
+        api.batch_update("staging-sheet-id", [cut.header_request(7)], tab="03_Events", purpose="row_sync",
+                         allow_header_rewrite=True, header_confirm_id="other")
+    with pytest.raises(UnsafeWriteError):
+        api.batch_update("staging-sheet-id", [cut.header_request(7)], tab="03_Events", purpose="row_sync")
+    assert all(c[0] == "GET" for c in sess.calls)
+    api.batch_update("staging-sheet-id", [cut.header_request(7)], tab="03_Events", purpose="row_sync",
+                     allow_header_rewrite=True, header_confirm_id="staging-sheet-id")
+    assert sess.calls[-1][0] == "POST"
 
 
 def test_append_rows_only_on_row_tabs(settings):

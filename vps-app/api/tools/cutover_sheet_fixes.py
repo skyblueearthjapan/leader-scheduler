@@ -95,7 +95,9 @@ def apply_header(api: Any, spreadsheet_id: str, *, confirm_id: str, gate: tuple[
     sheet_id = sheet_id_by_title(meta, TAB_EVENTS)
     if sheet_id is None:
         raise CutoverStop(f"タブ「{TAB_EVENTS}」がありません")
-    api.batch_update(spreadsheet_id, [header_request(sheet_id)], tab=TAB_EVENTS, purpose="row_sync")
+    # 見出しの行は安全装置が止める。この道具だけ、明示の引数（allow_header_rewrite と手で入れた ID）で通す
+    api.batch_update(spreadsheet_id, [header_request(sheet_id)], tab=TAB_EVENTS, purpose="row_sync",
+                     allow_header_rewrite=True, header_confirm_id=confirm_id)
     after = plan(api, spreadsheet_id)["header"]
     return {"ok": not after["needed"], "written": True, "before": before["current"], "after": after["current"]}
 

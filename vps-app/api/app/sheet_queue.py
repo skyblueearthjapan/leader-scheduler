@@ -13,8 +13,9 @@ from __future__ import annotations
 from datetime import date
 from typing import Any
 
-from sqlalchemy import func, select
+from sqlalchemy import func, inspect, select, update
 from sqlalchemy.orm import Session
+from sqlalchemy.orm.attributes import set_committed_value
 
 from app import timeutil
 from app.constants import WRITABLE_SETTING_KEYS
@@ -60,24 +61,44 @@ def next_seq(db: Session) -> int:
     return int(current) + 1
 
 
+def _bump_version(db: Session, table_name: str, row: Any) -> int:
+    """row_version を SQL の式（row_version + 1、RETURNING）で上げる。
+
+    同期（calendar_sync）と画面の保存が同じ行を同時に書いても、どちらの +1 も抜けない（PostgreSQL は行ロックで
+    後の UPDATE が前の確定を待ち、その値に +1 する）。読んだ時点の古い値に +1 して書き戻すと、片方の反映が抜ける。
+    """
+    model = _model(table_name)
+    mapper = inspect(model)
+    pk_cols = mapper.primary_key
+    ident = mapper.primary_key_from_instance(row)
+    stmt = (update(model)
+            .where(*[c == v for c, v in zip(pk_cols, ident)])
+            .values(row_version=model.row_version + 1)
+            .returning(model.row_version)
+            .execution_options(synchronize_session=False))
+    new_version = int(db.execute(stmt).scalar_one())
+    set_committed_value(row, "row_version", new_version)
+    return new_version
+
+
 def mark_dirty(db: Session, table_name: str, pk: Any) -> int:
     """行を「シートへ書く」印にする。新しい row_version を返す（同じトランザクション。commit しない）。"""
     if table_name == "sync_state" and str(pk) not in WRITABLE_SETTING_KEYS:
         raise ValueError(f"sync_state のキー「{pk}」はシートへ書きません")
     row = _load(db, table_name, pk)
-    row.row_version = int(row.row_version or 0) + 1
-    db.flush()
+    db.flush()  # 業務の変更を先に書く（その後で row_version だけを SQL で上げる）
+    version = _bump_version(db, table_name, row)
     key = pk_text(table_name, pk)
     state = db.get(Outbox, (table_name, key))
     now = timeutil.now_utc()
     if state is None:
-        state = Outbox(table_name=table_name, pk=key, desired_version=row.row_version, synced_version=0,
+        state = Outbox(table_name=table_name, pk=key, desired_version=version, synced_version=0,
                        synced_values={}, state="ok", attempts=0, next_try_at=now, last_error="",
                        first_dirty_at=now, seq=next_seq(db))
         db.add(state)
     else:
         was_clean = state.desired_version <= state.synced_version
-        state.desired_version = row.row_version
+        state.desired_version = max(int(state.desired_version or 0), version)
         if was_clean or state.first_dirty_at is None:
             state.first_dirty_at = now
             state.next_try_at = now
@@ -85,7 +106,7 @@ def mark_dirty(db: Session, table_name: str, pk: Any) -> int:
             if state.state == "retry":
                 state.state = "ok"
     db.flush()
-    return row.row_version
+    return version
 
 
 def enqueue_event_row(db: Session, event_id: str) -> int:

@@ -6,7 +6,10 @@ Drive の copy は使わない（委任のスコープに Drive が無い）。�
 
 - 読む元は本番の ID（config.PROD_SPREADSHEET_ID_FIXED）だけ。本番には書かない（GET だけ）。
 - 作った後に新しいシートを読み直し、タブごとに UNFORMATTED と FORMATTED の値が本番と同じか確かめる。
-- 作った ID は .env の STAGING_SPREADSHEET_ID に入れ、config.STAGING_SPREADSHEET_ID_KNOWN に足す（ディレクター）。
+- 作った ID を出力するだけ（.env は書き換えない）。人が .env の STAGING_SPREADSHEET_ID に入れて api を起動し直す。
+  config.STAGING_SPREADSHEET_ID_KNOWN にはディレクターが足す。
+- .env の STAGING_SPREADSHEET_ID が仮の値（staging-sheet-not-created-yet）のままでも動く（本番を読むのと、新しい
+  ファイルを作るだけ）。
 - 時間帯（properties.timeZone）と地域（locale）も本番と同じにする（日付・日時のシリアル値の読み方が変わらないように）。
 
 使い方（VPS。worker のコンテナ。APP_ENV=staging の .env で）:
@@ -23,7 +26,7 @@ from typing import Any, Optional
 
 from app import timeutil
 from app.config import PROD_SPREADSHEET_ID_FIXED, PRODUCTION_IDS
-from app.services.sheets_api import API_BASE, SheetsError, quote_sheet, sheet_titles
+from app.services.sheets_api import SheetsError, quote_sheet, sheet_titles
 
 GRID_FIELDS = ("properties(title,timeZone,locale),"
                "sheets(properties(sheetId,title,index,gridProperties),"
@@ -96,8 +99,7 @@ def compare_values(source_values: tuple[list, list], target_values: tuple[list, 
 
 def create(api: Any, body: dict) -> str:
     """spreadsheets.create（新しいファイル。既存のシートには書かない）。作った ID。"""
-    created = api._call("POST", API_BASE, body=body)
-    new_id = str(created.get("spreadsheetId") or "")
+    new_id = api.create_spreadsheet(body)
     if not new_id or new_id in PRODUCTION_IDS:
         raise StagingStop(f"作ったスプレッドシートの ID が正しくありません: {new_id}")
     return new_id
@@ -115,7 +117,8 @@ def run(api: Any, *, title: str, dry_run: bool) -> dict:
     target = api.read_both(new_id, [quote_sheet(t) for t in source["titles"]])
     mismatches = compare_values(source["values"], target, source["titles"])
     return {"ok": not mismatches, "dryRun": False, "spreadsheetId": new_id, "mismatches": mismatches, **summary,
-            "next": "この ID を .env の STAGING_SPREADSHEET_ID と config.STAGING_SPREADSHEET_ID_KNOWN に入れてください"}
+            "next": ("この ID を .env の STAGING_SPREADSHEET_ID に入れ、api を起動し直してください"
+                     "（config.STAGING_SPREADSHEET_ID_KNOWN にはディレクターが足します）")}
 
 
 def main(argv: Optional[list] = None) -> int:  # pragma: no cover - VPS で動かす

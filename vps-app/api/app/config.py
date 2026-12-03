@@ -34,6 +34,9 @@ PRODUCTION_IDS: frozenset[str] = frozenset({PROD_SPREADSHEET_ID_FIXED, PROD_GAS_
 
 # ステージングの ID（ステージングのシートを作ったら、ディレクターがここに足す。本番がこれを指していれば書かない）
 STAGING_SPREADSHEET_ID_KNOWN = ""
+# ステージングのシートを作る前の仮の値。この値のとき staging は「シートへ書かない・読まない」で起動する
+# （api は動く。worker の行の反映・マスタの取り込み・照合は止まる。カレンダー同期は移行済みの印が無いので動かない）
+STAGING_SPREADSHEET_ID_PLACEHOLDER = "staging-sheet-not-created-yet"
 KNOWN_STAGING_IDS: frozenset[str] = frozenset(i for i in (STAGING_SPREADSHEET_ID_KNOWN,) if i)
 
 log = logging.getLogger(__name__)
@@ -58,8 +61,9 @@ class Settings(BaseSettings):
     google_oauth_client_id: str = Field(min_length=1)
     google_oauth_client_secret: str = Field(min_length=1)
     session_secret: str = Field(min_length=32)
-    session_max_age_days: int = Field(default=90, ge=1, le=90)
-    session_idle_hours: int = Field(default=2160, ge=1, le=24 * 90)
+    # ログインの持ち時間（ディレクター判断で 14 日・無操作 168 時間＝7 日）
+    session_max_age_days: int = Field(default=14, ge=1, le=90)
+    session_idle_hours: int = Field(default=168, ge=1, le=24 * 90)
     allowed_domain: str = Field(min_length=1)
     # オーナー（常に admin。委任の開始もこの人だけ）。空なら起動しない
     bootstrap_admins: str = Field(min_length=1)
@@ -164,6 +168,11 @@ class Settings(BaseSettings):
     @property
     def is_staging(self) -> bool:
         return self.app_env == "staging"
+
+    @property
+    def sheets_enabled(self) -> bool:
+        """この環境のシートを読み書きしてよいか（staging で STAGING_SPREADSHEET_ID が仮の値なら False）。"""
+        return not (self.is_staging and self.staging_spreadsheet_id == STAGING_SPREADSHEET_ID_PLACEHOLDER)
 
     @property
     def db_spreadsheet_id(self) -> str:

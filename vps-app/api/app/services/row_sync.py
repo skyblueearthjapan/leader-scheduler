@@ -2,16 +2,25 @@
 
 worker の行の反映のレーン（全体で 1 本。2 秒ごと）が run_once(session_factory, limit=50) を呼ぶ。
 
+0. 移行済みの印（sync_state の migration_completed_at。tools.migrate_from_sheets が成功したときだけ書く）が無ければ
+   何もしない（空の DB でシートの既存行を上書きしないため。理由は job_runs とログに出す）。staging で
+   STAGING_SPREADSHEET_ID が仮の値のときも何もしない。
+
 1. outbox の desired_version > synced_version の行を選ぶ（blocked と再試行の待ちは除く）。新しい行（sheet_row が NULL）は
    seq 順（前の新しい行が待ちなら後ろも待つ＝作った順を守る）、ほかは first_dirty_at 順。
 2. write_gate.check が通らなければ何も書かず、理由を返す（止めたことは job_runs の kind='row_sync' に 1 回だけ残す）。
    スプレッドシートの時間帯（properties.timeZone）が DB_SHEET_TIMEZONE と違うときも書かない。
+   production は、さらに書く直前に本番シートの 01_Settings を読み直し（write_gate.live_check）、
+   vps_migrated_to_url が PUBLIC_ORIGIN と違えば書かない。
 3. 03_Events・04_DaySettings・05_Notes: タブを読み、DB の sheet_row の行の A 列（キー）が DB と同じか確かめる。
    違えば A 列から探し直し（ほかの DB の行のものでない行）、見つからなければ書かずに blocked。
    新しい行は「どれかの列に値がある最後の行」（GAS の getLastRow）の次へ、作った順に書く。行の数が足りなければ
    appendDimension（末尾だけ）。values.append は使わない（罠 86。安全装置も許さない）。書いた位置を sheet_row に入れる。
-   書きかけで落ちた新しい行（同じキーで、どの DB の行のものでもない行）があれば、その行を使う。
+   書きかけで落ちた新しい行（同じキーで、どの DB の行のものでもない行）があれば、その行を使う（拾う）。
+   タブが無いときは、そのタブの仕事だけ blocked にして、ほかのタブは続ける。
 4. 書くのは synced_values（最後にシートへ書いた値）と違う列だけ。新しい行は全列。型は sheet_codec（GAS と同じ形）。
+   拾った行は、まずシートの値を読み、DB と違う列だけを書く。DB が持っていない列（board_ 列 L〜N・P・Q・S・T）で、
+   DB が空・シートに値がある列は書かずに残し、job_runs（kind='row_sync'、preserved）とログに記録する。
    04_DaySettings で外した日（type=''）は B〜E を空にする（行は消さない。7-2）。まだ行の無い外した日は書かない。
 5. 01_Settings: gcal_last_sync_at の値の 1 セルだけ（SheetsApi.write_setting_value が A 列のキーを確かめてから書く）。
    行は sheet_settings（master_sync が読んだ 01_Settings）の同じキーの最初の行（GAS の setGcalSyncSetting_ と同じ）。
@@ -35,9 +44,9 @@ from typing import Any
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from app import sheet_queue, timeutil
-from app.constants import KEY_GCAL_LAST_SYNC_AT, TAB_SETTINGS
-from app.models import SYNCED_TABLES, JobRun, Outbox, SheetSetting
+from app import safety, sheet_queue, timeutil
+from app.constants import KEY_GCAL_LAST_SYNC_AT
+from app.models import SYNCED_TABLES, JobRun, Outbox
 from app.safety import UnsafeWriteError
 from app.services import sheet_codec as codec
 from app.services import write_gate
@@ -50,10 +59,17 @@ BACKOFF_SECONDS = 30  # Sheets API そのものが失敗したとき、レーン
 RUN_KIND = "row_sync"  # job_runs の kind（止めた・再開した記録）
 ROW_TABLES = ("events", "day_settings", "notes")
 READ_LAST_COLUMN = "Z"  # 「どれかの列に値がある最後の行」を見る右端
+# 拾った行で、DB が空ならシートの値を空で上書きしない列（DB が持っていないかもしれない画面の書き足し）
+PRESERVE_ON_ADOPT = {"events": frozenset({"board_title", "board_location", "board_memo", "display_order", "pin",
+                                          "board_updated_at", "board_updated_by"})}
 
 
 class LaneHalt(RuntimeError):
-    """レーンを止める理由（時間帯の違い・タブが無い・関所が閉じている）。行ごとの再試行はしない。"""
+    """レーンを止める理由（時間帯の違い・関所が閉じている）。行ごとの再試行はしない。"""
+
+
+class TabMissing(LaneHalt):
+    """タブが無い（そのタブの仕事だけ blocked にして、ほかのタブは続ける）。"""
 
 
 @dataclass
@@ -109,6 +125,8 @@ class Work:
     skip_write: bool = False  # 書く物が無い（外した日でまだ行が無い など）
     error: str = ""
     blocked: str = ""
+    assume_synced: list[str] = field(default_factory=list)  # 拾った行で書かずに「反映済み」とする列
+    preserved: list[dict] = field(default_factory=list)  # 拾った行で空で上書きしなかった列（記録）
 
     @property
     def spec(self) -> codec.TabSpec | None:
@@ -202,7 +220,7 @@ def load_tab(api: SheetsApi, sid: str, meta: dict, spec: codec.TabSpec, tz: Any)
     """タブのデータ行を読み、キーと「どれかの列に値がある最後の行」を求める。タブが無ければ LaneHalt。"""
     sheet_id = sheet_id_by_title(meta, spec.tab)
     if sheet_id is None:
-        raise LaneHalt(f"タブ「{spec.tab}」がありません（タブは作りません）。行の反映を止めました。")
+        raise TabMissing(f"タブ「{spec.tab}」がありません（タブは作りません）。このタブの行の反映を止めました。")
     row_count = int(_grid_props(meta, spec.tab).get("rowCount") or 0)
     grid = api.get_values(sid, a1(spec.tab, f"A{spec.start_row}:{READ_LAST_COLUMN}"), "UNFORMATTED_VALUE")
     keys: dict[int, str] = {}
@@ -267,10 +285,41 @@ def place_rows(tab: TabState, works: list[Work], claimed: dict[int, tuple[str, s
         taken[w.target_row] = (w.pk, key)
 
 
+def adopted_attrs(tab: TabState, w: Work, tz: Any) -> list[str]:
+    """拾った行の書く列: シートの今の値と DB が違う列だけ。
+
+    DB が持っていない列（PRESERVE_ON_ADOPT）で DB が空・シートに値があるものは書かず、w.preserved に記録する。
+    書かない列は w.assume_synced に入れ、DB の今の値で「反映済み」とする（次の回に空で書き直さない）。
+    """
+    spec = tab.spec
+    urow = codec.grid_row(tab.grid, w.target_row, spec.start_row)
+    protect = PRESERVE_ON_ADOPT.get(w.table, frozenset())
+    out: list[str] = []
+    for i, col in enumerate(spec.columns):
+        raw = codec.cell_at(urow, i)
+        value, _kind = codec.decode_cell(col, raw, "", tz)
+        if col.kind == "date" and value is None and not codec.is_blank(raw):
+            value = codec.js_string(raw)
+        sheet = codec.canonical(col, value)
+        current = codec.canonical(col, w.values.get(col.attr))
+        if sheet == current:
+            w.assume_synced.append(col.attr)
+            continue
+        db_empty = current in ("", "FALSE")
+        sheet_has = sheet not in ("", "FALSE")
+        if col.attr in protect and db_empty and sheet_has:
+            w.assume_synced.append(col.attr)
+            w.preserved.append({"table": w.table, "pk": w.pk, "row": w.target_row, "attr": col.attr,
+                                "sheet": sheet[:200]})
+            continue
+        out.append(col.attr)
+    return out
+
+
 def changed_attrs(w: Work) -> list[str]:
-    """書く列。新しい行・拾った行は全列、今ある行は synced_values と違う列だけ。"""
+    """書く列。新しい行は全列、今ある行は synced_values と違う列だけ（拾った行は adopted_attrs）。"""
     spec = w.spec
-    if w.is_new or w.adopted:
+    if w.is_new:
         return [c.attr for c in spec.columns]
     out = []
     for c in spec.columns:
@@ -328,7 +377,8 @@ def merge_synced(current: dict | None, written: dict) -> dict:
 
 def _snap(w: Work, kinds: dict) -> dict:
     spec = w.spec
-    snap = {a: codec.canonical(spec.column(a), w.values.get(a)) for a in (w.attrs or [])}
+    attrs = list(w.attrs or []) + [a for a in w.assume_synced if a not in (w.attrs or [])]
+    snap = {a: codec.canonical(spec.column(a), w.values.get(a)) for a in attrs}
     snap[codec.KINDS_KEY] = kinds
     return snap
 
@@ -340,7 +390,7 @@ def write_tab(api: SheetsApi, sid: str, tab: TabState, works: list[Work], tz: An
         if w.blocked or w.skip_write:
             continue
         if not w.attrs:
-            w.written = {codec.KINDS_KEY: {}}
+            w.written = _snap(w, {})
             continue
         reqs, kinds = cell_requests(tab, w, tz)
         plans.append((w, reqs, kinds))
@@ -377,8 +427,8 @@ def write_tab(api: SheetsApi, sid: str, tab: TabState, works: list[Work], tz: An
 
 
 def settings_row_for(db: Session, key: str) -> int | None:
-    """01_Settings で key の行（上から最初。GAS の setGcalSyncSetting_ と同じ）。"""
-    return db.scalar(select(func.min(SheetSetting.sheet_row)).where(SheetSetting.key == key))
+    """01_Settings で key の行（上から最初。GAS の setGcalSyncSetting_ と同じ。safety が書く行の照合にも使う）。"""
+    return safety.settings_row_for(db, key)
 
 
 def write_setting(api: SheetsApi, sid: str, w: Work, row: int | None, *, purpose: str) -> None:
@@ -395,7 +445,7 @@ def write_setting(api: SheetsApi, sid: str, w: Work, row: int | None, *, purpose
         w.attrs = []
         return
     try:
-        api.write_setting_value(sid, w.pk, row, value, purpose=purpose)
+        api.write_setting_value(sid, w.pk, row, value, allowed_row=row, purpose=purpose)
     except UnsafeWriteError:
         raise
     except SheetsError as error:
@@ -500,7 +550,13 @@ def run_once(session_factory: Callable[[], Session], limit: int = 50, *, api: Sh
     empty = {"ok": True, "written": 0, "skipped": 0, "blocked": 0, "failed": 0, "gate": ""}
     if _lane.backoff_until and now < _lane.backoff_until:
         return {**empty, "ok": False, "error": "一時的な失敗の後の待ち"}
+    if not getattr(settings, "sheets_enabled", True):
+        _halt(session_factory, "ステージングのシートがまだありません（STAGING_SPREADSHEET_ID が仮の値）")
+        return {**empty, "ok": False, "halted": "STAGING_SHEET_NOT_SET"}
     with session_factory() as db:
+        if not write_gate.migration_completed(db):
+            _halt(session_factory, write_gate.NOT_MIGRATED_REASON)
+            return {**empty, "ok": False, "halted": write_gate.NOT_MIGRATED_REASON}
         works, missing = select_work(db, limit, now)
     if not works and not missing:
         return empty
@@ -521,18 +577,28 @@ def run_once(session_factory: Callable[[], Session], limit: int = 50, *, api: Sh
             if sheet_tz != settings.db_sheet_timezone:
                 raise LaneHalt(f"スプレッドシートの時間帯（{sheet_tz or '空'}）が DB_SHEET_TIMEZONE"
                                f"（{settings.db_sheet_timezone}）と違うため、行の反映を止めました。")
+            # production: 書く直前に本番シートの移転モードの印を読み直す（DB に写した値は数分古いことがある）
+            live_ok, live_reason = write_gate.live_check(api, sid, settings)
+            if not live_ok:
+                raise LaneHalt("書き込みの関所: " + live_reason)
             for table in ROW_TABLES:
                 group = [w for w in works if w.table == table]
                 if not group:
                     continue
                 spec = codec.SPECS[table]
-                tab = load_tab(api, sid, meta, spec, tz)
+                try:
+                    tab = load_tab(api, sid, meta, spec, tz)
+                except TabMissing as missing_tab:
+                    log.error("row_sync: %s", missing_tab)
+                    for w in group:
+                        w.blocked = str(missing_tab)
+                    continue
                 with session_factory() as db:
                     claimed = claimed_rows(db, spec)
                 place_rows(tab, group, claimed)
                 for w in group:
                     if not w.blocked and not w.skip_write:
-                        w.attrs = changed_attrs(w)
+                        w.attrs = adopted_attrs(tab, w, tz) if w.adopted else changed_attrs(w)
                 write_tab(api, sid, tab, group, tz, purpose="row_sync")
             settings_works = [w for w in works if w.table == "sync_state"]
             if settings_works:
@@ -565,7 +631,13 @@ def run_once(session_factory: Callable[[], Session], limit: int = 50, *, api: Sh
         return {**empty, "ok": False, "error": f"{type(error).__name__}: {error}"[:500], "skipped": len(works)}
     _resume(session_factory)
     counts = save_results(session_factory, works, missing, timeutil.now_utc())
-    return {**empty, **counts, "ok": counts["failed"] == 0 and counts["blocked"] == 0}
+    preserved = [p for w in works for p in w.preserved]
+    result = {**empty, **counts, "ok": counts["failed"] == 0 and counts["blocked"] == 0}
+    if preserved:
+        log.warning("row_sync: 拾った行で、DB が空・シートに値がある列を空で上書きしませんでした: %s", preserved[:20])
+        _record(session_factory, True, {"preserved": preserved[:200], "preservedCount": len(preserved)})
+        result["preserved"] = len(preserved)
+    return result
 
 
 # ===== 管理者の欄と手での操作 =====
