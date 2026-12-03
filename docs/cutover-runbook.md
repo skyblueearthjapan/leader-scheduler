@@ -28,3 +28,15 @@
 2. GAS エディタで `exitMigrationMode`（印を空にし、同期トークンを空にし、1 分トリガーを作り直す）。
 3. 本番デプロイは新しい版のままでよい（印が無ければ今までと同じ動き）。気になるなら版 39 に戻す。
 4. ポータルの行き先を元の `/exec` に戻す。
+
+## 実施の記録（2026-12-03）
+
+- 22:36 VPS の api・worker を止める。GAS へ Cutover.gs を送り、版 40 を作って本番デプロイを 39 → 40。
+- 22:41 GAS エディタで `enterMigrationModeForLeader`: `rows=1 triggersRemoved=1`。
+- 本番シートの控えは Drive のコピーが委任の権限（spreadsheets・calendar.readonly だけ）で作れなかったため、移行の道具の `--snapshot-out` で全タブの値を `/opt/leader/cutover/out/prod-sheet-snapshot-20261203.json` に控えた。DB は `/opt/leader/cutover/leader-staging-before-cutover-20261203.dump`、`.env` は `.env.before-cutover`。
+- 22:44 `APP_ENV=production`・`PORTAL_URL=https://portal.lineworks-local.net/`。移行は差 0（予定 258・書き足し 14・日の設定 3・備考 2）。sessions・audit_log を空に。
+- api → worker の順に起動。行の反映は関所を通り、種別の書き直し 121 行が本番シートへ。照合（check）は 3 タブとも差 0。
+- 古い `/exec` → 移転のお知らせ → 新しいアプリ（ログインし直し）→ ボードが今と同じ、を Edge で確かめた。
+- 癖 9: 5 行目の見出しを書き直した。癖 10: 01_Settings の 19・20 行に TRAVEL・HOLIDAY（空を確かめてから）。
+- 社内ポータルへのリンクを新ポータルへ（VPS 版・GAS 版とも。GAS は版 41 をデプロイ）。ポータルの APP_MASTER の書き換えは上田さんに依頼。
+- 22:51 本番 DB のバックアップ 1 回（64KB）。
