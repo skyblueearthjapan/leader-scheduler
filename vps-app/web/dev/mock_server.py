@@ -74,6 +74,7 @@ def ev(eid, d, start="", end="", all_day=False, title="", typ="", location="", m
         "display_order": 0,
         "pin": False,
         "gcal_status": "confirmed",
+        "board_updated_at": "",
     }
 
 
@@ -120,6 +121,8 @@ def bootstrap():
         "notes": {BASE.strftime("%Y-%m"): "今月の備考"},
         "daySettings": {iso(BASE + timedelta(days=1)): "HOLIDAY"},
         "syncStatus": {"enabled": True, "lastSyncAt": "2026-12-03T11:15:44Z", "calendarId": "cal@example"},
+        "notesUpdatedAt": {BASE.strftime("%Y-%m"): "2026-12-01T00:00:00.000Z"},
+        "daySettingsUpdatedAt": {iso(BASE + timedelta(days=1)): "2026-12-01T00:00:00.000Z"},
     }
 
 

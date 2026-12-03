@@ -32,7 +32,7 @@ HEALTHCHECK --interval=15s --timeout=5s --retries=5 CMD curl -fs http://localhos
 
 # 既定は api（DB の構成を最新にしてから起動）。worker は compose で command を差し替える。
 # X-Forwarded-* を信じるのは FORWARDED_ALLOW_IPS（compose で web コンテナの固定 IP）からだけ。
-CMD ["sh", "-c", "alembic upgrade head && exec uvicorn --factory app.main:create_app --host 0.0.0.0 --port 8000 --proxy-headers --forwarded-allow-ips=\"${FORWARDED_ALLOW_IPS:-127.0.0.1}\""]
+CMD ["sh", "-c", "alembic upgrade head && exec uvicorn --factory app.main:create_app --host 0.0.0.0 --port 8000 --no-access-log --proxy-headers --forwarded-allow-ips=\"${FORWARDED_ALLOW_IPS:-127.0.0.1}\""]
 
 
 # ---- 試験用（本番には使わない） ----

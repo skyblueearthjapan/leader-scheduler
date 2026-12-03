@@ -72,7 +72,7 @@
 | `saveBoardOverride(payload)` | `{gcal_event_id, board_title, board_location, board_memo, type, display_order, pin, hidden}` | `{ok:true, gcal_event_id}` | editor。`INVALID: gcal_event_id が必要です`、`NOT_FOUND: 対象イベントがありません`、`OUT_OF_EDITABLE_RANGE: 当月＋翌月のみ編集可能です`、`FORBIDDEN` |
 | `upsertNote(monthKey, text)` | `'YYYY-MM'`, 文字 | `{ok:true}` | editor。`INVALID_MONTH`、`OUT_OF_EDITABLE_RANGE` |
 | `setDaySetting(dateISO, type, memo)` | `'YYYY-MM-DD'`, `'WORKDAY'`/`'HOLIDAY'`/`''`, 文字 | `{ok:true, action:'removed'|'updated'|'created'}` | editor。`type=''` は解除（**VPS は行を消さず type と memo を空にする**） |
-| `manualSyncNow()` | なし | `{ok:true, created, updated}`（0 件なら GAS は `{ok:true, imported:0}`）／`{ok:false, error:'SYNC_DISABLED'|'CALENDAR_ID_NOT_SET'|'LOCK_TIMEOUT'}` | 誰でも（読むだけで害がない） |
+| `manualSyncNow()` | なし | `{ok:true, created, updated}`（0 件なら GAS は `{ok:true, imported:0}`）／`{ok:false, error:'SYNC_DISABLED'|'CALENDAR_ID_NOT_SET'|'LOCK_TIMEOUT'|'NOT_MIGRATED'}`。**ほかの失敗の詳細は editor 未満には `SYNC_FAILED` だけ** | 誰でも（読むだけで害がない）。**鍵を待たない。読み直しは 20 件まで。nginx で 1 分 6 回** |
 | **`listArchive(monthKey)`** | `'YYYY-MM'` | `{ok:true, events:[{date,end_date,start_time,end_time,is_all_day,type,title,location,memo,is_deleted}]}`。**削除済みも返し is_deleted を付ける**。並びは getBootstrap と同じ | 誰でも（読むだけ）。`INVALID_MONTH`（癖 5） |
 | `resetAndResync()` | なし | `{ok:true, cleared, synced}` | admin（403）。DB の events を消して全件取り直し、シートの行は row_sync が書き直す |
 | `diagnoseGcalSync()` | なし | `{settings:{calendarId,enabled,lastSyncAt}, issues:[...], calendarAccess, ok}` | admin（403） |
@@ -116,7 +116,7 @@
 |---|---|---|
 | `notes` | 05_Notes（A 月キー・B 備考・C 更新日時・D 更新者、2 行目から） | `month_key` PK, `note`, `updated_at`(+`_text`), `updated_by`, `row_version`, `sheet_row`, `cell_kinds` |
 | `day_settings` | 04_DaySettings（A 日付・B 種別・C メモ・D 更新日時・E 更新者、2 行目から） | `date` PK, `type`（`''` は解除済み）, `memo`, `updated_at`(+`_text`), `updated_by`, `row_version`, `sheet_row`, `cell_kinds` |
-| `sync_state` | 01_Settings の B 列（`gcal_last_sync_at` だけ） | `key` PK, `value`, `updated_at`, `row_version`, `sheet_row`。`sheet_settings_read_at`・`calendar_last_error` は DB だけ |
+| `sync_state` | 01_Settings の B 列（`gcal_last_sync_at` だけ） | `key` PK, `value`, `updated_at`, `row_version`, `sheet_row`。`sheet_settings_read_at`・`calendar_last_error`・**`migration_completed_at`（移行の道具が成功したときだけ書く。無い間は calendar_sync・row_sync・reconcile・manualSyncNow・resetAndResync が動かない）** は DB だけ |
 | `sheet_settings` | 01_Settings の A2:B（取り込み。シートが正） | `sheet_row` PK, `key`, `value`（JS の String() の形）, `value_kind` |
 | `event_types` | 01_Settings の 13 行目〜（A コード・B 名前・C 色・D 並び・E 有効） | `sheet_row` PK, `code`, `label`, `color`, `sort_text`, `enabled_text` |
 | `event_statuses` | 01_Settings の 25 行目〜（A〜D） | `sheet_row` PK, `code`, `label`, `sort_text`, `enabled_text` |
@@ -139,7 +139,8 @@
 - 01_Settings（`sheet_settings`）の `gcal_sync_enabled` が TRUE でなければ `SYNC_DISABLED`、`gcal_calendar_id` が空なら `CALENDAR_ID_NOT_SET`。読むカレンダーは `safety.assert_readable_calendar` を通る 1 つだけ。
 - 範囲: 今月 1 日 − `gcal_range_margin_days`（既定 7）日 〜 再来月の margin 日（GAS の `new Date(y, m + 1, marginDays)` と同じ）。
 - **癖 2**: `syncToken` を使わず、毎回範囲の全件（`showDeleted=true`、`singleEvents=true`）を `CalendarApi.list_events` で読む。
-- **癖 3**: 範囲の全件に出てこなかった DB の予定（範囲内・削除でない）は `CalendarApi.get_event` で読み直し、日付・削除を直す（404/410 は削除）。`last_seen_at` で見分ける。
+- **癖 3**: 範囲の全件に出てこなかった DB の予定（範囲内・削除でない）は `CalendarApi.get_event` で読み直し、日付・削除を直す（404/410 は削除）。`last_seen_at` で見分け、**30 分より古い行だけ**を読み直す（毎回同じ行を読まない）。404/410 以外の失敗は記録して残りを続ける（失敗した予定は次の回）。**カレンダーを読む間は DB を読むだけにし、書くのは読み終えた後。`last_seen_at` は確定の直前に 1 回の UPDATE。**
+- **移行済みの印**（`sync_state.migration_completed_at`）が無ければ何もしない（`NOT_MIGRATED`。sync_state にも書かない）。
 - 変換は GAS の `buildGcalPatch_` と同じ（終日は start.date、時刻ありは Asia/Tokyo の日付と `HH:mm`）。gcal_ 列と `end_date` だけを書き、board_ 列は触らない。新しい予定は `type`＝`classify_event_type`（**癖 10**: 会議系は `MEET`。GAS の正規表現の順は `calendar_sync._RULES`）。
 - 変わった行は `sheet_queue.enqueue_event_row`。終わったら `sync_state` の `gcal_last_sync_at` を `timeutil.iso_utc_z(now)` にして `enqueue_setting_cell`。
 - 戻り値は `{ok, created, updated}` に内訳（`deleted`・`refetched`・`skipped`）を足したもの。commit は呼び出し側（worker は `run_scheduled`、RPC は rpc.py）。
@@ -171,6 +172,9 @@ GAS は `deleteRow` で行を消すが、VPS は行を消さない（`deleteDime
 - **癖 10**: マスタに `TRAVEL`・`HOLIDAY` が無ければ、オーナーに見せてから 01_Settings に足す（シートが正なので、足すのは人か GAS 側の作業。VPS のコードからは書かない）。既存の `type='MEETING'` の 28 行を `MEET` に直す。
 - **癖 11**: 種別が空の 93 行は自動分類で埋める。ただし board_ 列に値がある・`board_updated_at` がある行（画面で書き換えた行）は除く。
 - **癖 9**: 切り替えのとき 03_Events の 5 行目の見出しを今の列の意味（A `gcal_event_id` 〜 U `gcal_imported_at`）に書き直す。見出し行は `safety` の行単位の書き込みでは書けないので、切り替えの手順（人が見て）で行う。
+- 移行の道具は、差 0 で終えたときだけ移行済みの印（`sync_state.migration_completed_at`）を書く。05_Notes の同じ月キーの行は、更新日時が一番新しい行（同じなら下の行）を使う。
+- `tools/backfill_calendar.py`: 移行の後に 1 回だけ、シートにある最も古い日付〜同期の範囲の前を取り直し、end_date と削除を直す（board_ 列は触らない。シートへは変わった行だけ積む）。
+- GAS 側の移転モードは `gas/Cutover.gs`（`enterMigrationMode(url)`・`exitMigrationMode()`。持ち主だけ。切り替えの日まで本番へ push しない）。
 
 ## 8. 担当をまたぐ関数（形の約束）
 
@@ -201,19 +205,20 @@ GAS は `deleteRow` で行を消すが、VPS は行を消さない（`deleteDime
 
 - 設定は fail-closed（`app/config.py`）: 必須の値が欠けている、`PROD_SPREADSHEET_ID`・`GCAL_CALENDAR_ID` がコードの定数と違う、staging で `STAGING_SPREADSHEET_ID` が空か本番と同じ、`PUBLIC_ORIGIN` が https でない、`PORTAL_URL` が https でない、などは起動しない。
 - 書けるスプレッドシートは環境に 1 つ（production は本番、staging はステージングのコピー）。**production 以外は本番のシート ID に書けない**（`safety.assert_writable`）。
-- 書けるタブ: `03_Events`・`04_DaySettings`・`05_Notes`（行単位）と `01_Settings` の B 列 1 セル（`gcal_last_sync_at` の行だけ。B5〜B7 は不可。書く前に A 列のキーを読んで照合）。`02_Users` とマスタの行は読むだけ。
+- 書けるタブ: `03_Events`・`04_DaySettings`・`05_Notes`（行単位。見出しの行＝03 は 1〜5 行目、04・05 は 1 行目は不可。癖 9 の道具だけ `allow_header_rewrite=True` と ID の手入力で 03 の 5 行目を書ける）と `01_Settings` の B 列 1 セル（`gcal_last_sync_at` の行だけ。その行は DB に写したシート（`sheet_settings`）から決め、要求の行と違えば止める。B5〜B7 は不可。書く前に A 列のキーを読んで照合）。`02_Users` とマスタの行は読むだけ。
 - 使える書き方: `batchUpdate` の `updateCells`（`start` 指定）と `appendDimension`（行）だけ。`values.update`・`append`・`clear`・`deleteDimension`・`insertDimension` は使わない。
 - カレンダーは `GCAL_CALENDAR_ID` を GET で読むだけ。Gmail・Drive は使わない。
-- **write_gate**（`services/write_gate.py`）: 01_Settings が `SHEET_WRITE_GATE_MAX_MINUTES`（10）分以内に読めていること。production は、さらに 01_Settings のキー `vps_migrated_to_url` の値（末尾の `/` は除く）が `PUBLIC_ORIGIN` と同じであること。GAS に doPost が無いので、移転モードの印をシートに置く。
+- **write_gate**（`services/write_gate.py`）: 01_Settings が `SHEET_WRITE_GATE_MAX_MINUTES`（10）分以内に読めていること。production は、さらに 01_Settings のキー `vps_migrated_to_url` の値（末尾の `/` は除く）が `PUBLIC_ORIGIN` と同じであること。GAS に doPost が無いので、移転モードの印をシートに置く。production は、行の反映の 1 回ごとの始め（書く直前）に本番シートの `vps_migrated_to_url` を Sheets API で読み直し（`write_gate.live_check`）、違えば書かない。
 - **GAS 側の約束（切り替えの担当が GAS に足す）**: `enterMigrationMode(url)` で 01_Settings に `vps_migrated_to_url` の行（無ければ足す）と URL を書き、1 分トリガーを止める（トリガーの関数も移転モードなら何もしない）。`exitMigrationMode()` で空にする。VPS は 01_Settings にキーの行を足さない。
 
 ## 10. 切り替えと戻し（骨組み。詳しくは後の段階）
 
 1. シートの控え（Sheets API の `spreadsheets.create`＋`copyTo`、または人が「コピーを作成」）と DB のダンプを `cutover/` に置く。
-2. GAS を移転モードにする（1 分トリガーが止まる）→ VPS の `.env` を `APP_ENV=production` → api だけ起動して安全装置を確かめる → worker（`SKIP_DAILY_ON_STARTUP=1`）。
-3. 移行道具で取り込み（癖 10・11）→ 03_Events の見出しを書き直す（癖 9）→ 照合で差 0。
+2. GAS を移転モードにする（`gas/Cutover.gs` の `enterMigrationMode(url)`。1 分トリガーが止まり、書く関数は `{ok:false,error:'MIGRATED'}`、doGet は移転のお知らせ）→ VPS の `.env` を `APP_ENV=production` → **api だけ起動**して安全装置を確かめる。
+3. **`docker compose run --rm worker python -m tools.migrate_from_sheets --source sheets …`** で取り込み（癖 10・11。差 0 で終えたときだけ移行済みの印を書く）→ **worker を起動**（`SKIP_DAILY_ON_STARTUP=1`）→ 03_Events の見出しを書き直す（癖 9。`tools.cutover_sheet_fixes apply-header --confirm-spreadsheet-id <ID>`）→ 過去分の取り直し（`tools.backfill_calendar`。1 回だけ）→ 照合で差 0。
+   ステージングの初回は、委任の許可 → `tools.make_staging_sheet`（ID を出力するだけ）→ `.env` の `STAGING_SPREADSHEET_ID` に ID → api 再起動 → migrate（`--source sheets` はステージングでも本番シートを読むだけ。DB へ入れる）→ worker 起動（`vps-app/docs/RUNBOOK.md`）。
 4. 社内ポータルのリンクを `https://leader.lineworks-local.net` に替える。
-5. 戻すとき: worker を止めて outbox を流しきる → GAS の `gcal_sync_token` を空にする（戻した GAS が全件を取り直す）→ `exitMigrationMode()` → ポータルのリンクを戻す。
+5. 戻すとき: worker を止めて outbox を流しきる → `exitMigrationMode()`（印を空にし、`gcal_sync_token` を空にして戻した GAS が全件を取り直すようにし、1 分トリガーを作り直す）→ ポータルのリンクを戻す。
 
 ## 11. 環境変数（`.env.example`）
 
@@ -224,10 +229,10 @@ GAS は `deleteRow` で行を消すが、VPS は行を消さない（`deleteDime
 | `APP_IMAGE_TAG` | イメージのタグ |
 | `POSTGRES_USER`・`POSTGRES_PASSWORD`・`POSTGRES_DB` | DB（compose が `DATABASE_URL` を作る） |
 | `GOOGLE_OAUTH_CLIENT_ID`・`GOOGLE_OAUTH_CLIENT_SECRET`・`ALLOWED_DOMAIN` | ログイン（社内ドメイン `lineworks-local.info` だけ） |
-| `SESSION_SECRET`・`SESSION_MAX_AGE_DAYS`(90)・`SESSION_IDLE_HOURS`(2160) | セッション |
+| `SESSION_SECRET`・`SESSION_MAX_AGE_DAYS`(14)・`SESSION_IDLE_HOURS`(168) | セッション（2026-12-03 ディレクター判断で 90 日から縮めた） |
 | `BOOTSTRAP_ADMINS` | 常に admin（委任の開始もこの人だけ） |
 | `FERNET_KEY`・`DELEGATE_EMAIL` | 委任 |
-| `PROD_SPREADSHEET_ID`・`STAGING_SPREADSHEET_ID` | シート |
+| `PROD_SPREADSHEET_ID`・`STAGING_SPREADSHEET_ID` | シート（staging でシートを作る前は `staging-sheet-not-created-yet`。このときはシートを読まない・書かない） |
 | `GCAL_CALENDAR_ID` | 読むカレンダー |
 | `PORTAL_URL` | 社内ポータル（`/api/config`） |
 | `DB_SHEET_TIMEZONE` | シートの時間帯（IANA） |

@@ -49,3 +49,7 @@ IDEMPOTENCY_STATES = ("running", "done")
 # sync_state のキー（DB だけの状態）
 STATE_SHEET_SETTINGS_READ_AT = "sheet_settings_read_at"  # 01_Settings を最後に読めた時刻（ISO、UTC）
 STATE_CALENDAR_LAST_ERROR = "calendar_last_error"
+# 移行（tools.migrate_from_sheets）が成功した時刻（ISO、UTC）。これが無い間は worker の calendar_sync・row_sync・
+# reconcile と、画面の manualSyncNow・管理者の resetAndResync は何もしない（シートの既存行を空の DB で上書きしないため）
+STATE_MIGRATION_COMPLETED_AT = "migration_completed_at"
+ERR_NOT_MIGRATED = "NOT_MIGRATED"

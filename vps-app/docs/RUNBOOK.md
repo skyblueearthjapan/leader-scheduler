@@ -25,8 +25,24 @@
 3. OAuth クライアント「Leader Scheduler (VPS)」のリダイレクト URI を登録する。
    - `https://leader.lineworks-local.net/auth/callback`
    - `https://leader.lineworks-local.net/auth/google-delegate/callback`
-4. 下の「デプロイ」で起動する（staging）。
-5. オーナーに、ログインしてから `https://leader.lineworks-local.net/auth/google-delegate/start` を開いてスプレッドシートとカレンダー（閲覧）を許可してもらう（未ログインで開くと 1 回目はログインだけで終わるので、もう一度開く）。
+4. 下の「ステージングの初回の流れ」で起動する。
+
+## ステージングの初回の流れ
+
+移行（シート → DB）が終わるまで worker は起動しません。移行済みの印（`sync_state` の `migration_completed_at`）が無い間は、worker を起動してもカレンダー同期・行の反映・照合は何もしません（空の DB でシートの既存行を上書きしないため）が、順番でも防ぎます。
+
+1. `.env` の `STAGING_SPREADSHEET_ID` は仮の値 `staging-sheet-not-created-yet` のままにする（このときは api だけ動き、シートを読まない・書かない）。
+2. **api だけ起動**する: `sg docker -c 'docker compose up -d db api web cloudflared backup'`（`docker compose up -d api` と同じく worker は起動しない）。`/healthz` が `{"ok":true,"env":"staging"}`。
+3. **委任の許可**: オーナーに、ログインしてから `https://leader.lineworks-local.net/auth/google-delegate/start` を開いてスプレッドシートとカレンダー（閲覧）を許可してもらう（未ログインで開くと 1 回目はログインだけで終わるので、もう一度開く）。
+4. **ステージングのシートを作る**: `sg docker -c 'docker compose run --rm worker python -m tools.make_staging_sheet --dry-run'` の後、`--dry-run` を外して動かす。本番は読むだけで、新しいファイルを作るだけ。作ったシートの ID が出力される（`.env` は書き換えない）。
+5. **.env に ID を入れる**: 出力された ID を `/opt/leader/.env` の `STAGING_SPREADSHEET_ID` に人が書く。ディレクターは同じ ID を `config.STAGING_SPREADSHEET_ID_KNOWN` に足す（本番がステージングに書かないための照合）。
+6. **api を起動し直す**: `sg docker -c 'docker compose up -d api'`（設定を読み直す）。
+7. **移行する**: `sg docker -c 'docker compose run --rm worker python -m tools.migrate_from_sheets --source sheets --dry-run --report-out /tmp/r.json'` で報告を見てから、`docker compose run --rm worker python -m tools.migrate_from_sheets --source sheets` を動かす。`--source sheets` はステージングでも**本番シートから読むだけ**（書かない。自動試験 `test_20_staging_migration_reads_production_without_writing` が確かめる）で、DB に入れる。差 0 で終えたときだけ移行済みの印を書く（終了コード 0）。1 か 2 なら印は無く、worker を起動しても同期は動かない。
+8. **worker を起動**する: `sg docker -c 'docker compose up -d worker'`。起動ログの `schedules=` を確かめる（罠 73）。最初の `master_sync` が 01_Settings を読むと、行の反映が始まる（直した種別の O 列だけが書かれる）。
+9. 必要なら過去分を 1 回だけ取り直す: `docker compose exec -T worker python -m tools.backfill_calendar --dry-run` の後、`--dry-run` を外す（end_date と削除を直す。board_ 列は触らない）。
+10. 照合で差 0 を確かめる: `docker compose exec -T worker python -m app.worker run reconcile --check`。
+
+本番の切り替えも同じ順です（api だけ起動 → `docker compose run --rm worker python -m tools.migrate_from_sheets …`（印を書く）→ worker を起動）。GAS の移転モード（`gas/Cutover.gs` の `enterMigrationMode`）に入ってから移行します。
 
 ## デプロイ（git archive 方式）
 
@@ -70,7 +86,10 @@ ssh lineworks-vps-user "test \"\$(hostname)\" = srv1508169 || exit 9; cd /opt/le
 行の反映（`services/row_sync.run_once`）は予定ではなく、worker の専用のスレッドが 2 秒ごとに回します。
 
 - シートへ書く前の関所（`services/write_gate`）: 01_Settings の取り込みが `SHEET_WRITE_GATE_MAX_MINUTES` 分以内であること。本番は、さらに 01_Settings の `vps_migrated_to_url` が `PUBLIC_ORIGIN` と同じであること（GAS が移転モードのとき）。
-- 書いてよいもの: `03_Events`・`04_DaySettings`・`05_Notes`（行単位）と `01_Settings` の `gcal_last_sync_at` の B 列 1 セルだけ（`app/safety.py`）。
+- 本番は、さらに書く直前（行の反映の 1 回ごと）に本番シートの `vps_migrated_to_url` を Sheets API で読み直し、`PUBLIC_ORIGIN` と違えば書きません。
+- 書いてよいもの: `03_Events`・`04_DaySettings`・`05_Notes`（行単位。見出しの行は書かない）と `01_Settings` の `gcal_last_sync_at` の行の B 列 1 セルだけ（その行は DB に写したシートから決める。`app/safety.py`）。
+- 移行済みの印が無い間、`calendar_sync`・行の反映・`reconcile` は何もせず、画面の「GCal同期」と管理者の再同期は `NOT_MIGRATED` を返します。
+- 画面の「GCal同期」（`manualSyncNow`）は鍵を待たず（使用中なら `LOCK_TIMEOUT`）、読み直しは 20 件までです。nginx は 1 分に 6 回までに絞ります。
 
 ## ログインの取り消し
 

@@ -6,6 +6,8 @@
   （safety.assert_write_requests）。values.append・values.update・clear・行の削除は使わない。
 - 01_Settings へは write_setting_value だけで書く（A 列のキーを読んで確かめてから B 列の 1 セル）。
 - 読む関数は照合しない（本番のシートを読むのは許す。移行の道具が使う）。
+- 新しいスプレッドシートを作るのは create_spreadsheet だけ（ステージングのシートを作る道具が使う）。
+  _call はこのファイルの外から使わない（tests/test_config_safety.py が確かめる）。
 - 429・5xx は指数的に待って 4 回まで送り直す。
 
 使い方（D）:
@@ -132,10 +134,20 @@ class SheetsApi:
         safety.assert_writable(spreadsheet_id, tab, purpose, self.app_settings)
         safety.assert_write_method(method, tab)
 
-    def batch_update(self, spreadsheet_id: str, requests: Sequence[Mapping], *, tab: str, purpose: str) -> dict:
-        """spreadsheets.batchUpdate（updateCells と appendDimension だけ。すべて tab のシート）。"""
+    def batch_update(self, spreadsheet_id: str, requests: Sequence[Mapping], *, tab: str, purpose: str,
+                     settings_row: int | None = None, allow_header_rewrite: bool = False,
+                     header_confirm_id: str = "") -> dict:
+        """spreadsheets.batchUpdate（updateCells と appendDimension だけ。すべて tab のシート）。
+
+        settings_row: 01_Settings へ書くとき、書いてよい行（safety.settings_row_for。write_setting_value が渡す）。
+        allow_header_rewrite・header_confirm_id: 癖 9 の見出しの書き直しの道具だけ。ID を手で入れ、それがこの
+        スプレッドシートと同じときだけ 03_Events の 5 行目を書ける。
+        """
         safety.assert_writable(spreadsheet_id, tab, purpose, self.app_settings)
-        safety.assert_write_requests(requests, tab, self.sheet_id(spreadsheet_id, tab))
+        if allow_header_rewrite and (header_confirm_id or "").strip() != spreadsheet_id:
+            raise safety.UnsafeWriteError("見出しの書き直しには、シートの ID を手で入れてください（違う ID です）")
+        safety.assert_write_requests(requests, tab, self.sheet_id(spreadsheet_id, tab), settings_row=settings_row,
+                                     allow_header_rewrite=allow_header_rewrite)
         return self._call("POST", f"{API_BASE}/{spreadsheet_id}:batchUpdate", body={"requests": list(requests)})
 
     def append_rows(self, spreadsheet_id: str, tab: str, n: int, *, purpose: str = "row_sync") -> dict:
@@ -148,9 +160,10 @@ class SheetsApi:
         return self.batch_update(spreadsheet_id, [request], tab=tab, purpose=purpose)
 
     def write_setting_value(self, spreadsheet_id: str, key: str, row: int, value: str, *,
-                            purpose: str = "row_sync") -> dict:
+                            allowed_row: int | None, purpose: str = "row_sync") -> dict:
         """01_Settings の row 行目（1 始まり）の B 列へ value（文字）を書く。
 
+        allowed_row は DB に写したシートの内容から決めた key の行（safety.settings_row_for）。row と違えば書かない。
         書く前に A{row} を読み、key と同じでなければ書かない（SheetsError）。key は gcal_last_sync_at だけ
         （safety.assert_setting_key）。B5〜B7・見出しの行は safety.assert_settings_cell が拒む。
         """
@@ -158,6 +171,7 @@ class SheetsApi:
 
         safety.assert_setting_key(key)
         safety.assert_writable(spreadsheet_id, TAB_SETTINGS, purpose, self.app_settings)
+        safety.assert_settings_cell(int(row) - 1, 1, allowed_row=allowed_row)
         found = self.get_values(spreadsheet_id, a1(TAB_SETTINGS, f"A{int(row)}"), "FORMATTED_VALUE")
         actual = str(found[0][0]).strip() if found and found[0] else ""
         if actual != key:
@@ -168,7 +182,23 @@ class SheetsApi:
             "rows": [{"values": [{"userEnteredValue": {"stringValue": str(value)}}]}],
             "fields": "userEnteredValue",
         }}
-        return self.batch_update(spreadsheet_id, [request], tab=TAB_SETTINGS, purpose=purpose)
+        return self.batch_update(spreadsheet_id, [request], tab=TAB_SETTINGS, purpose=purpose,
+                                 settings_row=allowed_row)
+
+    # ----- 作る（ステージングのシートを作る道具だけ） -----
+
+    def create_spreadsheet(self, body: Mapping) -> str:
+        """spreadsheets.create で新しいスプレッドシートを作り、その ID を返す（既存のシートには書かない）。
+
+        作った ID が本番の ID（config.PRODUCTION_IDS）や空なら SheetsError。
+        """
+        from app.config import PRODUCTION_IDS
+
+        created = self._call("POST", API_BASE, body=dict(body))
+        new_id = str(created.get("spreadsheetId") or "")
+        if not new_id or new_id in PRODUCTION_IDS:
+            raise SheetsError(f"作ったスプレッドシートの ID が正しくありません: {new_id}")
+        return new_id
 
 
 # ===== 小道具 =====

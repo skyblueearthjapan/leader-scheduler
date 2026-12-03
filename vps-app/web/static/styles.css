@@ -894,6 +894,13 @@
     color: #334155;
     line-height: 1.5;
   }
+  /* カレンダーの説明（読むだけ。メモの欄はボードでの書き足しだけ） */
+  .gcal-source-desc{
+    margin-top: 6px;
+    white-space: pre-wrap;
+    max-height: 120px;
+    overflow-y: auto;
+  }
 
   /* VPS 版: 日時は表示だけ（変更は Google カレンダーで）の注記 */
   .dateLockNote{

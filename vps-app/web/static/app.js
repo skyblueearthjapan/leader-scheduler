@@ -13,7 +13,10 @@ const STATE = {
   events: [],
   eventById: new Map(),
   notes: {},  // 月ごとの備考 { 'YYYY-MM': 'text' }
-  daySettings: {}  // 日付設定 { 'YYYY-MM-DD': 'WORKDAY' | 'HOLIDAY' }
+  daySettings: {},  // 日付設定 { 'YYYY-MM-DD': 'WORKDAY' | 'HOLIDAY' }
+  // VPS 版: ログインし直した後の送り直しの確かめ用（サーバーの更新日時。ISO）
+  notesUpdatedAt: {},
+  daySettingsUpdatedAt: {}
 };
 
 // モーダル状態
@@ -248,6 +251,27 @@ function savePendingWrite_(method, args) {
   }
 }
 
+/**
+ * 退避した書き込みの対象を、退避した後にほかの人（または別の画面）が保存していたか。
+ * サーバーの更新日時（getBootstrap の board_updated_at・notesUpdatedAt・daySettingsUpdatedAt）が
+ * 退避した時刻より新しければ true（送り直すと後の保存を古い値で上書きしてしまう）。
+ */
+function pendingWriteIsStale_(w) {
+  const args = w.args || [];
+  let serverAt = '';
+  if (w.method === 'saveBoardOverride') {
+    const id = args[0] && args[0].gcal_event_id;
+    const ev = id ? STATE.eventById.get(id) : null;
+    serverAt = (ev && ev.board_updated_at) || '';
+  } else if (w.method === 'upsertNote') {
+    serverAt = STATE.notesUpdatedAt[args[0]] || '';
+  } else if (w.method === 'setDaySetting') {
+    serverAt = STATE.daySettingsUpdatedAt[args[0]] || '';
+  }
+  const t = serverAt ? Date.parse(serverAt) : NaN;
+  return !isNaN(t) && t > w.at;
+}
+
 /** ログインし直した後、退避した書き込みを送り直す（24 時間以内・同じメールのときだけ） */
 async function replayPendingWrites_() {
   let list = [];
@@ -264,7 +288,12 @@ async function replayPendingWrites_() {
   if (targets.length === 0) return false;
 
   let failed = 0;
+  let stale = 0;
   for (const w of targets) {
+    if (pendingWriteIsStale_(w)) {
+      stale++;  // 後からほかの保存があった（古い値で上書きしない）
+      continue;
+    }
     try {
       const res = await gas(w.method, ...(w.args || []));
       if (!res || !res.ok) failed++;
@@ -272,9 +301,13 @@ async function replayPendingWrites_() {
       failed++;
     }
   }
+  if (stale > 0) {
+    showToast('ログイン前の変更のうち ' + stale + ' 件は、その後にほかの保存があったため送りませんでした。'
+      + '内容を確かめて、必要なら入れ直してください', 'warning', 8000);
+  }
   if (failed > 0) {
     showToast('ログイン前の変更のうち ' + failed + ' 件を保存できませんでした', 'error', 6000);
-  } else {
+  } else if (stale < targets.length) {
     showToast('ログイン前の変更を保存しました', 'success', 3000);
   }
   return true;
@@ -458,6 +491,8 @@ async function boot() {
     STATE.eventById = new Map(STATE.events.map(e => [e.event_id || e.gcal_event_id, e]));
     STATE.notes = res.notes || {};
     STATE.daySettings = res.daySettings || {};
+    STATE.notesUpdatedAt = res.notesUpdatedAt || {};
+    STATE.daySettingsUpdatedAt = res.daySettingsUpdatedAt || {};
 
     renderHeader();
 
@@ -699,9 +734,14 @@ function renderMonthGrid(container, monthStart) {
     if (debounceTimer) clearTimeout(debounceTimer);
     debounceTimer = setTimeout(async () => {
       try {
-        await gas('upsertNote', mk, ta.value);
+        const res = await gas('upsertNote', mk, ta.value);
+        if (!res || !res.ok) {
+          showToast('備考を保存できませんでした: ' + getErrorMessage(res && res.error), 'error', 6000);
+        }
       } catch (e) {
         console.error('Note save error:', e);
+        // ログイン画面へ移る途中（401）はトーストを出さない（退避して、ログインし直した後に送り直す）
+        if (!GOING_TO_LOGIN) showToast('備考を保存できませんでした: ' + e.message, 'error', 6000);
       }
     }, 600);
   });
@@ -800,7 +840,8 @@ function fillForm(e) {
   // For board override: show board_title if exists, else gcal_title
   el('f_title').value = e.board_title || e.gcal_title || e.title || '';
   el('f_location').value = e.board_location || e.gcal_location || e.location || '';
-  el('f_memo').value = e.board_memo || e.memo || '';
+  // メモはボードでの書き足し（board_memo）だけを編集する。カレンダーの説明は上の「GCal元情報」に読むだけで出す
+  el('f_memo').value = e.board_memo || '';
   el('f_order').value = (e.display_order ?? '') === '' ? '' : e.display_order;
 
   // 時計表示を更新
@@ -816,12 +857,15 @@ function fillForm(e) {
   // Show GCal source info if available
   const gcalInfo = el('gcalSourceInfo');
   if (gcalInfo) {
-    if (e.gcal_title) {
+    if (e.gcal_title || e.gcal_description) {
       gcalInfo.style.display = 'block';
       gcalInfo.innerHTML = '<div class="gcal-source-label">Googleカレンダーの元情報:</div>'
-        + '<div class="gcal-source-text">' + esc(e.gcal_title)
+        + '<div class="gcal-source-text">' + esc(e.gcal_title || '')
         + (e.gcal_location ? ' @' + esc(e.gcal_location) : '')
-        + '</div>';
+        + '</div>'
+        + (e.gcal_description
+          ? '<div class="gcal-source-text gcal-source-desc">' + esc(e.gcal_description) + '</div>'
+          : '');
     } else {
       gcalInfo.style.display = 'none';
     }
@@ -940,16 +984,26 @@ function onSave() {
     // ========== 更新（saveBoardOverride） ==========
     const eventId = CURRENT_EVENT_ID;
     const originalEvent = { ...STATE.eventById.get(eventId) };
+    // カレンダーの値と同じ件名・場所は書き足しにしない（空で送る＝カレンダーの値を使う。癖 12）
+    const gcalTitle = (originalEvent.gcal_title || '').trim();
+    const gcalLocation = (originalEvent.gcal_location || '').trim();
+    const gcalDescription = (originalEvent.gcal_description || '').trim();
+    const boardTitle = payload.title.trim() === gcalTitle ? '' : payload.title;
+    const boardLocation = payload.location.trim() === gcalLocation ? '' : payload.location;
+    const boardMemo = payload.memo;
+    const shownMemo = (boardMemo.trim() && gcalDescription)
+      ? boardMemo.trim() + '\n――――\n' + gcalDescription
+      : (boardMemo.trim() || gcalDescription);
 
     // 楽観的UI更新（日付・時刻は画面から変えられないので触らない）
     updateEventInUI(eventId, {
       type: payload.type,
-      title: payload.title,
-      location: payload.location,
-      memo: payload.memo,
-      board_title: payload.title,
-      board_location: payload.location,
-      board_memo: payload.memo,
+      title: boardTitle.trim() || gcalTitle,
+      location: boardLocation.trim() || gcalLocation,
+      memo: shownMemo,
+      board_title: boardTitle.trim(),
+      board_location: boardLocation.trim(),
+      board_memo: boardMemo.trim(),
       display_order: payload.display_order,
       _pending: true
     });
@@ -961,14 +1015,14 @@ function onSave() {
     // バックグラウンドで保存
     enqueueSave({
       execute: async () => {
+        // pin は送らない（画面にピンの欄が無い。送るとほかの人が付けたピンを外してしまう）
         const res = await gas('saveBoardOverride', {
           gcal_event_id: eventId,
-          board_title: payload.title,
-          board_location: payload.location,
-          board_memo: payload.memo,
+          board_title: boardTitle,
+          board_location: boardLocation,
+          board_memo: boardMemo,
           type: payload.type,
-          display_order: payload.display_order !== '' ? payload.display_order : 0,
-          pin: false
+          display_order: payload.display_order !== '' ? payload.display_order : 0
         });
         if (res && res.ok) {
           const event = STATE.eventById.get(eventId);
@@ -997,7 +1051,10 @@ function getErrorMessage(errorCode) {
     'INVALID_DATE': '日付の形式が不正です',
     'TYPE_REQUIRED': '予定種別を選択してください',
     'TITLE_REQUIRED': '件名を入力してください',
-    'NOT_FOUND': '予定が見つかりません'
+    'NOT_FOUND': '予定が見つかりません',
+    'LOCK_TIMEOUT': '同期中です。少し待ってからもう一度お試しください',
+    'NOT_MIGRATED': '準備中のため、まだ同期できません',
+    'SYNC_FAILED': 'カレンダーを読めませんでした。少し待ってからもう一度お試しください'
   };
   return errorMessages[errorCode] || errorCode || '不明なエラー';
 }
@@ -1406,7 +1463,7 @@ document.addEventListener('DOMContentLoaded', () => {
           showToast('同期完了（新規:' + (res.created || 0) + ' 更新:' + (res.updated || 0) + '）', 'success');
           await boot();
         } else {
-          showToast('同期失敗: ' + (res?.error || '不明'), 'error');
+          showToast('同期失敗: ' + getErrorMessage(res?.error), 'error');
         }
       } catch (e) {
         showToast('同期エラー: ' + e.message, 'error');

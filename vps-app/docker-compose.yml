@@ -13,8 +13,8 @@ x-api-env: &api-env
   GOOGLE_OAUTH_CLIENT_ID: ${GOOGLE_OAUTH_CLIENT_ID}
   GOOGLE_OAUTH_CLIENT_SECRET: ${GOOGLE_OAUTH_CLIENT_SECRET}
   SESSION_SECRET: ${SESSION_SECRET}
-  SESSION_MAX_AGE_DAYS: ${SESSION_MAX_AGE_DAYS:-90}
-  SESSION_IDLE_HOURS: ${SESSION_IDLE_HOURS:-2160}
+  SESSION_MAX_AGE_DAYS: ${SESSION_MAX_AGE_DAYS:-14}
+  SESSION_IDLE_HOURS: ${SESSION_IDLE_HOURS:-168}
   ALLOWED_DOMAIN: ${ALLOWED_DOMAIN}
   BOOTSTRAP_ADMINS: ${BOOTSTRAP_ADMINS}
   FERNET_KEY: ${FERNET_KEY}
@@ -46,6 +46,10 @@ services:
       PGTZ: Asia/Tokyo
     volumes:
       - leader-pgdata:/var/lib/postgresql/data
+    # postgres の入口は root で始まり、データの持ち主を直してから postgres に切り替える（そのための権限だけ残す）
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: ["ALL"]
+    cap_add: ["CHOWN", "DAC_OVERRIDE", "FOWNER", "SETGID", "SETUID"]
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}"]
       interval: 10s
@@ -91,6 +95,10 @@ services:
       - ./web/nginx.conf:/etc/nginx/conf.d/default.conf:ro
       # 画面（index.html・styles.css・app.js）。vps-app/web/static をそのまま置く
       - ./web/static:/usr/share/nginx/html:ro
+    # nginx は root で 80 番を開き、worker を nginx ユーザーで動かす（そのための権限だけ残す）
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: ["ALL"]
+    cap_add: ["CHOWN", "SETGID", "SETUID", "NET_BIND_SERVICE"]
     depends_on:
       api:
         condition: service_healthy
@@ -111,6 +119,9 @@ services:
     command: ["tunnel", "--no-autoupdate", "run"]
     environment:
       TUNNEL_TOKEN: ${TUNNEL_TOKEN}
+    # cloudflared は外へつなぐだけ（特別な権限は要らない）
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: ["ALL"]
     depends_on:
       web:
         condition: service_healthy
@@ -130,6 +141,10 @@ services:
       - ${BACKUPS_HOST_PATH:-./backups}:/backups
       - ./backup/backup_entrypoint.sh:/usr/local/bin/backup_entrypoint.sh:ro
     entrypoint: ["/bin/sh", "/usr/local/bin/backup_entrypoint.sh"]
+    # pg_dump で控えを書くだけ（crond がジョブを動かす権限と、置き場へ書く権限だけ残す）
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: ["ALL"]
+    cap_add: ["DAC_OVERRIDE", "SETGID", "SETUID"]
     depends_on:
       db:
         condition: service_healthy

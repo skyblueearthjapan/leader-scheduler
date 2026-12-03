@@ -118,6 +118,16 @@ def _open_write_gate(request, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _migration_done(request, monkeypatch):
+    """移行済みの印は、ほかの試験では「済み」にしておく。印そのものの試験は @pytest.mark.real_migration_gate を付ける。"""
+    if request.node.get_closest_marker("real_migration_gate"):
+        return
+    from app.services import write_gate
+
+    monkeypatch.setattr(write_gate, "migration_completed", lambda *a, **k: True)
+
+
+@pytest.fixture(autouse=True)
 def _reset_registries():
     """登録（RPC・予定）を試験ごとに空へ戻す。"""
     rpc.reset_registry()

@@ -235,6 +235,9 @@ def sync_masters(db: Session, *, api: SheetsApi | None = None, app_settings: Any
 
     settings = app_settings or get_settings()
     now = timeutil.now_utc()
+    if not getattr(settings, "sheets_enabled", True):
+        log.warning("master_sync: ステージングのシートがまだありません（STAGING_SPREADSHEET_ID が仮の値）。読みません")
+        return {"ok": False, "counts": {}, "changed": False, "error": "STAGING_SHEET_NOT_SET"}
     try:
         api = api or api_factory(db, settings)
         settings_grid, users_grid = read_sheets(api, settings.db_spreadsheet_id)

@@ -10,6 +10,7 @@
   mark_dirty。row_sync が write_gate と safety を通して、その列だけ DB の値で書き直す）。
   シートにだけある行は消さず書かず、報告だけ。
 - 歯止め（罠 49）: DB の events が 0 行か、シートのキーのある行より DB の行が少なければ、積み直さずに止める。
+  移行済みの印（write_gate.migration_completed）が無いとき、ステージングのシートがまだ無いときも何もしない。
 - 戻り値 {ok, checkOnly, diffs（差の数の合計）, tabs:{タブ: {...}}, requeued}。check_only のとき ok は「差 0」。
   切り替え直後の「差 0」の確かめ: `python -m app.worker run reconcile --check`。
 
@@ -27,7 +28,7 @@ from sqlalchemy.orm import Session
 from app import sheet_queue
 from app.constants import KEY_GCAL_LAST_SYNC_AT, TAB_SETTINGS
 from app.models import SYNCED_TABLES, Event, Outbox, SyncState
-from app.services import row_sync
+from app.services import row_sync, write_gate
 from app.services import sheet_codec as codec
 from app.services.sheets_api import SheetsApi, SheetsError, a1, column_letter, quote_sheet, spreadsheet_timezone
 
@@ -159,7 +160,14 @@ def run(session_factory: Callable[[], Session], *, check_only: bool = True, api:
 
     settings = app_settings or get_settings()
     result: dict = {"ok": False, "checkOnly": check_only, "diffs": 0, "tabs": {}, "requeued": 0}
+    if not getattr(settings, "sheets_enabled", True):
+        result["stopped"] = "ステージングのシートがまだありません（STAGING_SPREADSHEET_ID が仮の値）。"
+        return result
     with session_factory() as db:
+        if not write_gate.migration_completed(db):
+            log.warning("reconcile: %s", write_gate.NOT_MIGRATED_REASON)
+            result["stopped"] = write_gate.NOT_MIGRATED_REASON
+            return result
         events = int(db.scalar(select(func.count()).select_from(Event)) or 0)
     if events == 0:
         result["stopped"] = "DB の events が 0 行のため、照合を止めました（積み直しません）。"

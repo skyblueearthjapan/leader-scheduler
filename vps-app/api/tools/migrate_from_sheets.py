@@ -24,6 +24,11 @@
   - 03_Events か 01_Settings が 0 行なら止める（罠 49）。移行先の表に行があれば止める（--truncate のときだけ空にしてから入れる）。
   - 1 トランザクションで入れる。入れた後に DB から読み直して、件数・状態別・種別・board_ の上書き件数をシートと比べ、
     reconcile.compare_tab で 1 セルずつ比べる（直した行は反映待ちなので比べない）。差 0 でなければ終了コード 1。
+  - 差 0 で終えたときだけ、移行済みの印（sync_state の migration_completed_at）を書く。印が無い間、worker の
+    カレンダー同期・行の反映・照合と、画面の GCal同期・管理者の再同期は動かない（空の DB でシートを上書きしないため）。
+  - 05_Notes で同じ月キーの行が重なったら、更新日時（C 列）が一番新しい行（同じなら下の行）を使う。row_sync もその行へ書く。
+  - ステージングでも読む元は本番のシート（読むだけ。書かない）。DB に入れた行の sheet_row は、本番のコピーである
+    ステージングのシートの同じ行を指す。
 
 使い方（VPS。worker のコンテナ。tools はイメージに入っている）:
   docker compose exec -T worker python -m tools.migrate_from_sheets --source sheets --dry-run --report-out /tmp/r.json
@@ -148,6 +153,30 @@ def fix_type(record: dict, classify) -> tuple[str, str]:
     return current, ""
 
 
+def _note_time(record: dict) -> float:
+    value = record.get("updated_at")
+    if isinstance(value, datetime):
+        return (value if value.tzinfo else value.replace(tzinfo=timeutil.UTC)).timestamp()
+    return float("-inf")
+
+
+def _pick_latest_notes(rows: list) -> list:
+    """05_Notes の同じ月キーの行から、更新日時が一番新しい行（同じなら下の行）を先頭に並べ直す。
+
+    GAS の upsertNote が同じ月の行を 2 つ作った場合（月キーが日付のセルになった行など）、新しい備考を使う。
+    使わない行は後ろに回り、_plain が「重なり」として報告する。
+    """
+    best: dict[str, tuple] = {}
+    for item in rows:
+        r, record, _kinds, logical = item
+        key = codec.row_key(codec.NOTES, logical.get("month_key"))
+        rank = (_note_time(record), r)
+        if key not in best or rank > best[key][0]:
+            best[key] = (rank, item)
+    chosen = {id(v[1]) for v in best.values()}
+    return [i for i in rows if id(i) in chosen] + [i for i in rows if id(i) not in chosen]
+
+
 def _classifier():
     from app.services.calendar_sync import classify_event_type
 
@@ -206,8 +235,11 @@ def prepare(reads: dict, now: datetime, classify=None) -> dict:
             return [], {"blankKeyRows": [], "badKeyRows": [], "emptyRows": 0, "duplicates": []}
         u, f = tabs[spec.tab]
         d = decode_tab(spec, u, f, tz)
+        rows = d["rows"]
+        if spec is codec.NOTES:
+            rows = _pick_latest_notes(rows)
         out, seen, dups = [], set(), []
-        for r, record, kinds, logical in d["rows"]:
+        for r, record, kinds, logical in rows:
             key = codec.row_key(spec, logical.get(spec.key_attr))
             if key in seen:
                 dups.append({"row": r, "key": key})
@@ -224,7 +256,9 @@ def prepare(reads: dict, now: datetime, classify=None) -> dict:
                     record[attr] = ""
             out.append({"record": record, "synced": synced, "version": 1})
         if dups:
-            warnings.append(f"{spec.tab}: 同じキーの行があります（上の行を使います。下の行は照合の notInDb に出ます）: {dups[:20]}")
+            which = ("更新日時が一番新しい行（同じなら下の行）を使います" if spec is codec.NOTES
+                     else "上の行を使います")
+            warnings.append(f"{spec.tab}: 同じキーの行があります（{which}。使わない行: {dups[:20]}）")
         return out, {"blankKeyRows": d["blankKeyRows"], "badKeyRows": d["badKeyRows"], "emptyRows": d["emptyRows"],
                      "duplicates": dups}
 
@@ -463,7 +497,19 @@ def run(reads: dict, engine: Optional[Any], *, dry_run: bool, truncate: bool = F
         insert_all(engine, prepared, truncate=truncate)
         report["verifyProblems"], detail = verify_in_db(engine, prepared, reads)
         report.update(detail)
+        if not report["verifyProblems"]:
+            report["migrationCompletedAt"] = mark_completed(engine)
     return report
+
+
+def mark_completed(engine: Any) -> str:
+    """移行済みの印を書く（差 0 で終えたときだけ）。これで worker のカレンダー同期・行の反映・照合が動き出す。"""
+    from sqlalchemy.orm import Session
+
+    from app.services import write_gate
+
+    with Session(engine) as db, db.begin():
+        return write_gate.mark_migration_completed(db)
 
 
 def _json_default(value: Any) -> Any:

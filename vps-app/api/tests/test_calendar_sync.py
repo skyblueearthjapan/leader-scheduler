@@ -240,10 +240,12 @@ def test_new_cancelled_instance_uses_original_start(ready, db):
     assert row.gcal_is_deleted is True and row.date == date(2026, 12, 10)
 
 
-def test_event_moved_out_of_range_is_refetched(ready, db):
+def test_event_moved_out_of_range_is_refetched(ready, db, monkeypatch):
     ready.items = [timed("mv", "2026-12-05T01:00:00Z", "2026-12-05T02:00:00Z", summary="移す")]
     run(db)
-    # 範囲の外（3 月）へ動かした → 範囲の取得に出てこない。events.get で読み直して日付を直す（癖 3）
+    # 範囲の外（3 月）へ動かした → 範囲の取得に出てこない。最後に見えてから 30 分を過ぎたら
+    # events.get で読み直して日付を直す（癖 3）
+    freeze_now(monkeypatch, NOW + timedelta(minutes=31))
     ready.items = []
     ready.singles["mv"] = timed("mv", "2027-03-10T01:00:00Z", "2027-03-10T02:00:00Z", summary="移す",
                                 updated="2026-12-02T00:00:00Z")
@@ -257,9 +259,10 @@ def test_event_moved_out_of_range_is_refetched(ready, db):
     assert ready.get_calls == []
 
 
-def test_missing_event_404_is_deleted(ready, db):
+def test_missing_event_404_is_deleted(ready, db, monkeypatch):
     ready.items = [timed("gone", "2026-12-05T01:00:00Z", "2026-12-05T02:00:00Z")]
     run(db)
+    freeze_now(monkeypatch, NOW + timedelta(minutes=31))
     ready.items = []
     ready.singles["gone"] = None  # 404・410 は CalendarApi.get_event が None を返す
     result = run(db)
@@ -280,6 +283,76 @@ def test_out_of_range_rows_and_deleted_rows_are_not_refetched(ready, db):
     ready.singles["long"] = None
     run(db)
     assert ready.get_calls == ["long"]
+
+
+def test_unlisted_row_is_refetched_only_after_stale_minutes(ready, db, monkeypatch):
+    """一覧に出ない範囲内の行（招待の非表示など）を毎回読み直さない。読み直した後 30 分は読み直さない。"""
+    db.add(Event(gcal_event_id="master-1", date=date(2026, 12, 10), end_date=date(2026, 12, 10),
+                 gcal_updated="2026-12-01T00:00:00.000Z", created_at=NOW, updated_at=NOW))
+    db.commit()
+    ready.singles["master-1"] = timed("master-1", "2026-12-10T10:00:00+09:00", "2026-12-10T11:00:00+09:00")
+    for _ in range(3):
+        run(db)
+    assert ready.get_calls == ["master-1"]
+    freeze_now(monkeypatch, NOW + timedelta(minutes=31))
+    run(db)
+    assert ready.get_calls == ["master-1", "master-1"]
+
+
+def test_refetch_failure_continues_with_the_rest(ready, db, monkeypatch):
+    """404・410 以外の失敗が 1 件あっても、残りは読み直す。失敗した予定は次の回にもう一度読む。"""
+    for gid in ("a-fail", "b-gone", "c-ok"):
+        db.add(Event(gcal_event_id=gid, date=date(2026, 12, 5), gcal_updated="2026-12-01T00:00:00.000Z",
+                     created_at=NOW, updated_at=NOW))
+    db.commit()
+    ready.singles.update({"a-fail": CalendarError("boom", 500), "b-gone": None,
+                          "c-ok": timed("c-ok", "2026-12-06T01:00:00Z", "2026-12-06T02:00:00Z",
+                                        updated="2026-12-02T00:00:00Z")})
+    result = run(db)
+    assert sorted(ready.get_calls) == ["a-fail", "b-gone", "c-ok"]
+    assert result["refetchFailed"] == 1 and result["refetchError"] == "boom"
+    assert db.get(Event, "b-gone").gcal_is_deleted is True
+    assert db.get(Event, "c-ok").date == date(2026, 12, 6)
+    assert db.get(Event, "a-fail").last_seen_at is None  # 次の回へ
+    ready.get_calls.clear()
+    ready.singles["a-fail"] = None
+    run(db)
+    assert ready.get_calls == ["a-fail"]
+    assert db.get(Event, "a-fail").gcal_is_deleted is True
+
+
+def test_no_row_write_before_calendar_reads_finish(ready, db):
+    """読み直し（events.get）の間は、予定の行に UPDATE を出さない（行ロックを持たない）。"""
+    from sqlalchemy import event as sa_event
+
+    db.add(Event(gcal_event_id="old-1", date=date(2026, 12, 5), gcal_updated="2026-12-01T00:00:00.000Z",
+                 created_at=NOW, updated_at=NOW))
+    db.commit()
+    ready.items = [timed("n1", "2026-12-05T01:00:00Z", "2026-12-05T02:00:00Z")]
+    writes_before_get = []
+    statements = []
+    engine = db.get_bind()
+
+    def on_exec(conn, cursor, statement, params, context, executemany):
+        statements.append(statement.split()[0].upper())
+
+    sa_event.listen(engine, "before_cursor_execute", on_exec)
+    original = ready.get_event
+
+    def get_event(cid, gid):
+        writes_before_get.extend(s for s in statements if s in ("UPDATE", "INSERT", "DELETE"))
+        return original(cid, gid)
+
+    ready.get_event = get_event
+    ready.singles["old-1"] = None
+    try:
+        run(db)
+    finally:
+        sa_event.remove(engine, "before_cursor_execute", on_exec)
+    assert ready.get_calls == ["old-1"]
+    assert writes_before_get == []
+    # last_seen_at は 1 回の UPDATE でまとめて書く
+    assert statements.count("UPDATE") >= 1
 
 
 def test_refetch_error_keeps_listing_results(ready, db):

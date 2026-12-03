@@ -4,7 +4,10 @@
   ステージングから本番のシートへは、どの道を通っても書かない。
 - 書いてよいタブと目的:
   - row_sync・reconcile: 03_Events・04_DaySettings・05_Notes（行単位）と、01_Settings の値の 1 セル（gcal_last_sync_at）。
-  - 01_Settings は B 列の 1 セルだけ。B5〜B7（基準月・編集できる月数・時間帯）と 13 行目より下（マスタ）は書かない。
+  - 01_Settings は gcal_last_sync_at の行の B 列の 1 セルだけ。その行は DB に写したシートの内容（sheet_settings）から
+    決め（settings_row_for）、書く要求の行がそれと違えば止める。B5〜B7（基準月・編集できる月数・時間帯）とマスタは書かない。
+  - 03〜05 の見出しの行（03 は 1〜5 行目、04・05 は 1 行目）は書かない。ただし癖 9 の見出しの書き直しの道具
+    （tools.cutover_sheet_fixes apply-header）だけは、allow_header_rewrite=True とシート ID の手入力で 03 の 5 行目を書ける。
   - 02_Users は書かない（シートが正。VPS は読むだけ）。
 - 使ってよい書き方: updateCells と appendDimension（ROWS。03〜05 の末尾だけ）。values.append・行や列やタブの
   挿入・削除・並べ替え・作り直し・clear は使わない（GAS の deleteRow も使わない。日の設定を外すときは行を消さず値を空にする）。
@@ -24,6 +27,11 @@ from typing import Any
 from app import config as _config
 from app.config import Settings, get_settings
 from app.constants import (
+    DAY_SETTINGS_DATA_START_ROW,
+    EVENTS_DATA_START_ROW,
+    EVENTS_HEADER_ROW,
+    KEY_GCAL_LAST_SYNC_AT,
+    NOTES_DATA_START_ROW,
     SETTINGS_KV_START_ROW,
     WRITABLE_SETTING_KEYS,
     TAB_DAY_SETTINGS,
@@ -58,6 +66,9 @@ APPENDABLE_TABS = ROW_TABS
 # 01_Settings で書いてはいけない行（B5 基準月・B6 編集できる月数・B7 時間帯）
 SETTINGS_PROTECTED_ROWS = frozenset({5, 6, 7})
 SETTINGS_VALUE_COLUMN_INDEX = 1  # B 列（0 始まり）
+# 行単位で書くタブのデータの最初の行（これより上は見出し）
+DATA_START_ROWS = {TAB_EVENTS: EVENTS_DATA_START_ROW, TAB_DAY_SETTINGS: DAY_SETTINGS_DATA_START_ROW,
+                   TAB_NOTES: NOTES_DATA_START_ROW}
 
 
 def _settings(settings: Settings | None) -> Settings:
@@ -75,6 +86,8 @@ def assert_writable(spreadsheet_id: str, tab: str, purpose: str, settings: Setti
     sid = (spreadsheet_id or "").strip()
     if not sid:
         raise UnsafeWriteError("書き込み先のスプレッドシート ID が空です")
+    if not getattr(s, "sheets_enabled", True):
+        raise UnsafeWriteError("ステージングのシートがまだありません（STAGING_SPREADSHEET_ID が仮の値）。書きません")
     if s.is_staging and sid in _config.PRODUCTION_IDS:
         raise UnsafeWriteError("ステージングから本番のスプレッドシートへは書き込めません")
     if not s.is_staging and sid in _config.KNOWN_STAGING_IDS:
@@ -97,11 +110,13 @@ def assert_write_method(method: str, tab: str) -> None:
         raise UnsafeWriteError(f"タブ「{tab}」には行を足せません")
 
 
-def assert_settings_cell(row_index: int, column_index: int, rows: int = 1, columns: int = 1) -> None:
-    """01_Settings へ書くのは B 列の 1 セルだけ。B5〜B7 は書かない。
+def assert_settings_cell(row_index: int, column_index: int, rows: int = 1, columns: int = 1, *,
+                         allowed_row: int | None = None) -> None:
+    """01_Settings へ書くのは gcal_last_sync_at の行の B 列の 1 セルだけ。
 
-    row_index・column_index は 0 始まり（updateCells の start）。その行の A 列が書いてよいキー
-    （constants.WRITABLE_SETTING_KEYS）であることは、SheetsApi.write_setting_value が書く直前に読んで確かめる。
+    row_index・column_index は 0 始まり（updateCells の start）。allowed_row（1 始まり）は DB に写したシートの内容
+    （sheet_settings）から決めた gcal_last_sync_at の行（settings_row_for）。無い・違えば書かない。
+    その行の A 列のキーは、SheetsApi.write_setting_value が書く直前にもう一度読んで確かめる。
     """
     row = int(row_index) + 1
     if rows != 1 or columns != 1:
@@ -112,6 +127,33 @@ def assert_settings_cell(row_index: int, column_index: int, rows: int = 1, colum
         raise UnsafeWriteError("01_Settings の見出しの行は書けません")
     if row in SETTINGS_PROTECTED_ROWS:
         raise UnsafeWriteError("01_Settings の B5〜B7（基準月・編集できる月数・時間帯）は書けません")
+    if allowed_row is None:
+        raise UnsafeWriteError("01_Settings の書いてよい行（gcal_last_sync_at の行）が決まっていません。書きません")
+    if row != int(allowed_row):
+        raise UnsafeWriteError(f"01_Settings で書けるのは gcal_last_sync_at の行（{allowed_row} 行目）だけです（{row} 行目）")
+
+
+def settings_row_for(db: Any, key: str = KEY_GCAL_LAST_SYNC_AT) -> int | None:
+    """DB に写した 01_Settings（sheet_settings）で key の行（上から最初。GAS の setGcalSyncSetting_ と同じ）。"""
+    from sqlalchemy import func, select
+
+    from app.models import SheetSetting
+
+    assert_setting_key(key)
+    return db.scalar(select(func.min(SheetSetting.sheet_row)).where(SheetSetting.key == key))
+
+
+def assert_row_area(tab: str, row_index: int, n_rows: int, *, allow_header_rewrite: bool = False) -> None:
+    """03〜05 の見出しの行への書き込みを止める（癖 9 の道具だけ 03 の 5 行目を 1 行書ける）。"""
+    start = DATA_START_ROWS.get(tab)
+    if start is None:
+        return
+    first = int(row_index) + 1
+    if first >= start:
+        return
+    if (allow_header_rewrite and tab == TAB_EVENTS and first == EVENTS_HEADER_ROW and n_rows == 1):
+        return
+    raise UnsafeWriteError(f"タブ「{tab}」の見出しの行（{start - 1} 行目まで）は書けません（{first} 行目）")
 
 
 def assert_setting_key(key: str) -> str:
@@ -129,8 +171,13 @@ def _cell_count(body: Mapping[str, Any]) -> tuple[int, int]:
     return n_rows, n_cols
 
 
-def assert_write_requests(requests: Iterable[Mapping[str, Any]], tab: str, sheet_id: int) -> None:
-    """spreadsheets.batchUpdate の要求を確かめる。updateCells と appendDimension（ROWS）だけ、すべて tab のシート。"""
+def assert_write_requests(requests: Iterable[Mapping[str, Any]], tab: str, sheet_id: int, *,
+                          settings_row: int | None = None, allow_header_rewrite: bool = False) -> None:
+    """spreadsheets.batchUpdate の要求を確かめる。updateCells と appendDimension（ROWS）だけ、すべて tab のシート。
+
+    01_Settings は settings_row（gcal_last_sync_at の行）の B 列 1 セルだけ。03〜05 は見出しの行を書かない
+    （allow_header_rewrite は癖 9 の見出しの書き直しの道具だけが渡す）。
+    """
     items = list(requests)
     if not items:
         raise UnsafeWriteError("書き込みの要求が空です")
@@ -152,9 +199,13 @@ def assert_write_requests(requests: Iterable[Mapping[str, Any]], tab: str, sheet
                 raise UnsafeWriteError("updateCells は start で書いてください（range は使わない）")
             area = body.get("start") or {}
             target = area.get("sheetId") if isinstance(area, Mapping) else None
+            n_rows, n_cols = _cell_count(body)
             if tab in CELL_TABS:
-                n_rows, n_cols = _cell_count(body)
-                assert_settings_cell(int(area.get("rowIndex", 0)), int(area.get("columnIndex", 0)), n_rows, n_cols)
+                assert_settings_cell(int(area.get("rowIndex", 0)), int(area.get("columnIndex", 0)), n_rows, n_cols,
+                                     allowed_row=settings_row)
+            else:
+                assert_row_area(tab, int(area.get("rowIndex", 0)), max(n_rows, 1),
+                                allow_header_rewrite=allow_header_rewrite)
         if target is None or int(target) != int(sheet_id):
             raise UnsafeWriteError(f"要求の sheetId がタブ「{tab}」と違います")
 
@@ -176,6 +227,10 @@ def assert_readable_calendar(calendar_id: str, settings: Settings | None = None)
 def verify_startup(settings: Settings | None = None) -> None:
     """起動時の確認（api と worker）。書き込み先が許可リストを通らなければ UnsafeWriteError で起動しない。"""
     s = _settings(settings)
+    if not getattr(s, "sheets_enabled", True):
+        assert_readable_calendar(s.gcal_calendar_id, s)
+        log.warning("safety: STAGING_SPREADSHEET_ID が仮の値です。シートへは書かず、読みもしません（worker のシート系は止まる）")
+        return
     target = writable_spreadsheet_id(s)
     for purpose, tabs in PURPOSE_TABS.items():
         for tab in tabs:
