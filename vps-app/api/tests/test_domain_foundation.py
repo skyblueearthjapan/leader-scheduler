@@ -31,8 +31,8 @@ def test_viewer_cannot_write(client, db, login_as, register_domain):
 
 def test_sync_and_archive_are_callable(client, login_as, register_domain):
     login_as(EMAIL)
-    sync = rpc_call(client, "manualSyncNow").json()
-    assert sync["ok"] is True and sync["created"] == 0 and sync["updated"] == 0
+    # 01_Settings を取り込む前は同期が無効（GAS と同じ SYNC_DISABLED）
+    assert rpc_call(client, "manualSyncNow").json() == {"ok": False, "error": "SYNC_DISABLED"}
     assert rpc_call(client, "listArchive", "2026-10").json() == {"ok": True, "events": []}
     assert rpc_call(client, "listArchive", "bad").json() == {"ok": False, "error": "INVALID_MONTH"}
 
