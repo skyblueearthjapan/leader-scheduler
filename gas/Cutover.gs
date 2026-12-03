@@ -175,3 +175,8 @@ function showMigrationMode() {
   console.log(JSON.stringify(result));
   return result;
 }
+
+/** スクリプトエディタは引数を渡せないので、切り替えの日はこれを実行する（URL は固定）。 */
+function enterMigrationModeForLeader() {
+  return enterMigrationMode('https://leader.lineworks-local.net');
+}
