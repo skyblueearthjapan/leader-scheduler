@@ -82,6 +82,10 @@ class Settings(BaseSettings):
 
     # スプレッドシートの時間帯（IANA 名。Sheets API の properties.timeZone を読んで決める。違えば行の反映を止める）
     db_sheet_timezone: str = Field(min_length=1)
+    # シートに見える日時の文字（壁時計）の時間帯。GAS は Asia/Tokyo の壁時計の文字（'yyyy-MM-dd HH:mm:ss' など）を
+    # setValues で書き、シートの時間帯（本番は Etc/GMT）の日時として入っている。値の読み書き（sheet_codec）はこちらを使う。
+    # db_sheet_timezone は「シートの設定が変わっていないか」の照合だけに使う（2026-12-03、本番は Etc/GMT と判明）
+    sheet_wall_timezone: str = "Asia/Tokyo"
 
     # シートへ書く前の関所（services/write_gate）: 01_Settings を読めた最後の時刻がこの分数より古ければ書かない
     sheet_write_gate_max_minutes: int = Field(default=10, ge=1, le=60)
@@ -116,7 +120,7 @@ class Settings(BaseSettings):
     def _strip(cls, v: str) -> str:
         return v.strip()
 
-    @field_validator("db_sheet_timezone")
+    @field_validator("db_sheet_timezone", "sheet_wall_timezone")
     @classmethod
     def _tz(cls, v: str) -> str:
         v = v.strip()
@@ -189,7 +193,8 @@ class Settings(BaseSettings):
 
     @property
     def db_sheet_tz(self) -> ZoneInfo:
-        return ZoneInfo(self.db_sheet_timezone)
+        """シートの値の読み書きに使う時間帯（壁時計）。照合用の db_sheet_timezone とは別。"""
+        return ZoneInfo(self.sheet_wall_timezone)
 
 
 @lru_cache(maxsize=1)

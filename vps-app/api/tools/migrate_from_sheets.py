@@ -186,7 +186,7 @@ def _classifier():
 def prepare(reads: dict, now: datetime, classify=None) -> dict:
     """読んだタブを確かめ、入れる行と報告の材料を作る。止める理由があれば MigrationStop。"""
     classify = classify or _classifier()
-    tz = codec.as_tz(reads["tz"] or "Asia/Tokyo")
+    tz = codec.as_tz(reads.get("wallTz") or "Asia/Tokyo")
     tabs = reads["tabs"]
     eu, ef = tabs[TAB_EVENTS]
     ev = decode_tab(codec.EVENTS, eu, ef, tz)
@@ -413,7 +413,7 @@ def verify_in_db(engine: Any, prepared: dict, reads: dict) -> tuple[list[str], d
 
     problems: list[str] = []
     detail: dict = {}
-    tz = codec.as_tz(reads["tz"] or "Asia/Tokyo")
+    tz = codec.as_tz(reads.get("wallTz") or "Asia/Tokyo")
 
     def rows_of(db, model) -> list[dict]:
         cols = [c.name for c in model.__table__.columns]
@@ -558,6 +558,7 @@ def main(argv: Optional[list] = None) -> int:
         if args.snapshot_out:
             Path(args.snapshot_out).write_text(json.dumps(reads, ensure_ascii=False, default=_json_default),
                                                encoding="utf-8")
+        reads["wallTz"] = settings.sheet_wall_timezone
         report = run(reads, None if args.dry_run else engine, dry_run=args.dry_run, truncate=args.truncate,
                      expected_tz=settings.db_sheet_timezone, app_env=settings.app_env)
     except (MigrationStop, SheetsError) as error:

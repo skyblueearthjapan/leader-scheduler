@@ -666,3 +666,17 @@ def test_20_runbook_order():
     assert i_api < i_mig < i_worker
     for step in ("make_staging_sheet", "STAGING_SPREADSHEET_ID", "google-delegate"):
         assert step in runbook
+
+
+def test_sheet_wall_timezone_is_separate_from_sheet_property_timezone(monkeypatch):
+    """本番シートの properties.timeZone は Etc/GMT。GAS は JST の壁時計の文字を書くので、値は JST の壁時計で読む。"""
+    from app.config import Settings
+    from app.services import sheet_codec as codec
+
+    fields = Settings.model_fields
+    assert "sheet_wall_timezone" in fields
+    assert fields["sheet_wall_timezone"].default == "Asia/Tokyo"
+    # 2026-12-03 20:15:00（JST の壁時計）を表すセルは、JST の 20:15 として読む（9 時間ずれない）
+    serial = codec.wall_to_serial(__import__("datetime").datetime(2026, 12, 3, 20, 15, 0))
+    moment = codec.serial_to_datetime(serial, "Asia/Tokyo")
+    assert moment.isoformat() == "2026-12-03T11:15:00+00:00"
