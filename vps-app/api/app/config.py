@@ -33,7 +33,7 @@ PROD_GAS_SCRIPT_ID_FIXED = "16eHZ7rB0NOlLEdJILrs-SHFlHCOjiDCMhNv2QMXlAhD_1jPlslh
 PRODUCTION_IDS: frozenset[str] = frozenset({PROD_SPREADSHEET_ID_FIXED, PROD_GAS_SCRIPT_ID_FIXED})
 
 # ステージングの ID（ステージングのシートを作ったら、ディレクターがここに足す。本番がこれを指していれば書かない）
-STAGING_SPREADSHEET_ID_KNOWN = ""
+STAGING_SPREADSHEET_ID_KNOWN = "1IwaGepgBBqXFUzpz71nqrUsfGNvSl9SZRLH8BTRhyFY"
 # ステージングのシートを作る前の仮の値。この値のとき staging は「シートへ書かない・読まない」で起動する
 # （api は動く。worker の行の反映・マスタの取り込み・照合は止まる。カレンダー同期は移行済みの印が無いので動かない）
 STAGING_SPREADSHEET_ID_PLACEHOLDER = "staging-sheet-not-created-yet"
