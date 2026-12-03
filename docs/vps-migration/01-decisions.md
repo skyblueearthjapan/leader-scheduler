@@ -18,7 +18,7 @@
 | # | 項目 | 判断 | 理由 |
 |---|---|---|---|
 | D1 | 構成 | FastAPI＋PostgreSQL＋worker＋nginx＋Cloudflare Tunnel。参照実装は休暇届（`D:\projects\kyuka-todoke-app\repo\vps-app`） | 前の 4 件と同じ。行単位のシート反映・委任・マスタ同期の部品がそろっている |
-| D2 | 名前 | アプリ名 `leader`、置き場 `/opt/leader`、URL `https://leader.lineworks-local.net`、Tunnel `leader-vps`、サブネット `10.95.0.0/24`（置く前に空きを確かめる）、OAuth クライアント `Leader Scheduler (VPS)` | 既存の名前と重ならない。「社長」を URL に出さない |
+| D2 | 名前 | アプリ名 `leader`、置き場 `/opt/leader`、URL `https://leader.lineworks-local.net`、Tunnel `leader-vps`、サブネット ~~`10.95.0.0/24`~~ ~~`10.96.0.0/24`~~ → **`10.97.0.0/24`**（2026-12-03。10.95 は日報 nippo が使用中、10.96 は並行で移行中の外出記入板が予約済み）、OAuth クライアント `Leader Scheduler (VPS)` | 既存の名前と重ならない。「社長」を URL に出さない |
 | D3 | データの正 | 予定・書き足し・備考・出勤日休日の正は VPS の DB。スプレッドシートには**今の列・形のまま、行単位でほぼ即時に**書き続ける（スキルの決定 A の型）。GAS へ戻せばシートの最新から再開できる | O2。シートを開いて見る使い方と、戻せる道を残す |
 | D4 | マスタと利用者 | 01_Settings の種別・状態マスタと 02_Users は**シートが正のまま**。VPS が数分おきに読む（今もシートを手で直して運用しているため） | O2。運用を変えない |
 | D5 | カレンダーの読み方 | VPS の worker が 1 分おきに Calendar API（読み取りのみ）で president@ のカレンダーを読む。委任のアカウントは今の GAS と同じ imaizumi@lineworks-local.info（`calendar.readonly` を委任の許可に足す） | 今と同じ間隔・同じ権限 |
