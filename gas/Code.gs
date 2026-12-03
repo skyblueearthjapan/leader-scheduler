@@ -94,7 +94,7 @@ function classifyEventType_(title, description) {
 function doGet(e) {
   const moved_ = migrationNoticePage_(e); if (moved_) return moved_;  // 移転モード（Cutover.gs）
   const t = HtmlService.createTemplateFromFile('index');
-  t.PORTAL_URL = 'https://script.google.com/a/macros/lineworks-local.info/s/AKfycbx2eyJMOYP9o--GPBuhY-pj071IIR6Kqb_0xALwwNzdLQZux0dIAlL3P9EoCucnzXA/exec';
+  t.PORTAL_URL = 'https://portal.lineworks-local.net/';
   return t.evaluate()
     .setTitle('社長スケジュール')
     .setXFrameOptionsMode(HtmlService.XFrameOptionsMode.ALLOWALL)
