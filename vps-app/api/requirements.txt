@@ -1,0 +1,17 @@
+# 実行に使うもの（api と worker で共用）。版は固定する。
+fastapi==0.165.0
+starlette==1.10.0
+uvicorn[standard]==0.32.1
+sqlalchemy==2.0.36
+alembic==1.14.0
+psycopg[binary]==3.2.3
+pydantic==2.10.3
+pydantic-settings==2.6.1
+pyjwt[crypto]==2.15.1
+cryptography==50.0.2
+itsdangerous==2.2.0
+httpx==0.28.1
+anyio==4.16.0
+google-auth==2.37.0
+requests==2.34.2
+tzdata==2024.2
