@@ -523,6 +523,11 @@
     display:flex; align-items:flex-end; gap:12px; flex-wrap:wrap;
   }
   .archive-controls label{margin-bottom:0;}
+  /* 癖 13: 白い引き出しの中の .btn は、ヘッダー用の白文字のままだと見えない（GAS 版と同じ癖。2026-12-03 直す） */
+  .drawer__panel .btn{
+    color:var(--text); background:#eef2f7; border:1px solid var(--line);
+  }
+  .drawer__panel .btn:hover{background:#e2e8f0;}
   .archive-controls input{width:auto; min-width:160px;}
 
   .tableWrap{margin-top:16px; overflow:auto; border:1px solid var(--line); border-radius:12px;}
